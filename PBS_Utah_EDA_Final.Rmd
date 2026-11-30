@@ -1,0 +1,1274 @@
+---
+title: "PBS Utah Donor Prediction — Exploratory Data Analysis"
+author: "Heidi Hatch"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    code_folding: show
+    df_print: paged
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  error = FALSE,
+  fig.width = 8,
+  fig.height = 5,
+  dpi = 120
+)
+
+library(tidyverse)
+library(janitor)
+library(lubridate)
+library(scales)
+library(patchwork)
+```
+
+
+```{r helper-functions}
+# Find date-like fields when reviewing historical coverage across sources.
+find_date_cols <- function(data) {
+  names(data)[
+    str_detect(
+      names(data),
+      "date|year|fy"
+    )
+  ]
+}
+
+# Parse common date formats found across exported source files.
+parse_date_flexible <- function(x) {
+  suppressWarnings(
+    parse_date_time(
+      x,
+      orders = c(
+        "ymd",
+        "mdy",
+        "dmy",
+        "ymd HMS",
+        "mdy HMS",
+        "dmy HMS"
+      )
+    )
+  )
+}
+
+# PBS Utah fiscal years run July through June.
+fiscal_year <- function(date) {
+  if_else(
+    month(date) >= 7,
+    year(date) + 1L,
+    year(date)
+  )
+}
+
+# Check whether a left join changes the number of rows.
+audit_join <- function(left, right, by) {
+  rows_before <- nrow(left)
+
+  joined <- left |>
+    left_join(
+      right,
+      by = by
+    )
+
+  tibble(
+    rows_before = rows_before,
+    rows_after = nrow(joined),
+    multiplier = nrow(joined) / rows_before
+  )
+}
+```
+
+
+# Summary of Learnings
+
+The exploratory analysis shows that historical giving behavior is strongly related to future donor behavior. The payment data are especially reliable, with approximately 1.72 million payment records, no missing donor IDs, dates, or payment amounts, and no exact duplicate payment rows. Payment amounts are highly right-skewed: the median payment is $6, while a small number of much larger gifts increase the overall average.
+
+Giving activity has generally increased over time. Unique paying constituents grew from about 30,820 in FY2021 to 38,166 in FY2026, while positive payment value increased from roughly $3.0 million to $4.27 million. The median payment remained $6 across the period, suggesting that growth is being driven more by increased participation, payment frequency, or larger gifts at the upper end than by increases in the typical payment amount.
+
+Giving is also concentrated among a smaller group of donors. The top 1% of donors account for about 17.5% of historical giving, while the top 10% account for approximately 47.6%. Donors with more frequent giving histories also contribute substantially more overall. Donors with one positive payment record had median total giving of $9, compared with $254 for donors with 11 or more positive payment records.
+
+The strongest relationship with future giving is recent giving behavior. Donors who gave in the current fiscal year gave again in the following fiscal year about 77.7% of the time, compared with only about 3.3% among those who did not give in the current year. Historical monetary value also shows a strong relationship with future giving: next-year giving rates rise steadily across higher lifetime-giving groups.
+
+Within the donor-retention panel, the exploratory next-fiscal-year target is reasonably balanced: about 54.9% of donor-year observations gave in the following year and 45.1% did not. Because this panel begins after each donor's first recorded positive payment, this result applies to retention/reactivation among prior donors rather than acquisition among all constituents.
+
+The supporting datasets vary more in quality. The constituent data contain about 27.6% missing values, campaign membership data about 24.7%, and legacy payment data about 48.1%. These sources may still provide useful information, but they require more careful feature selection and interpretation. Some constituent fields, including lifetime fundraising, donor classification, and sustainer status, also need to be reviewed for possible target leakage.
+
+Overall, the strongest candidate predictors identified in this EDA are recent giving, payment frequency, and historical donor value. The payment history alone appears to contain strong predictive information, while campaign, Passport, cultivation, and constituent characteristics should be tested to determine whether they add meaningful predictive value beyond historical giving behavior.
+
+# Business Context
+
+PBS Utah has an opportunity to use its historical donor, solicitation, engagement, campaign, and programming data to better understand which constituents may be stronger candidates for future fundraising outreach.
+
+The broader project is expected to support donor targeting, segmentation, and solicitation planning. The eventual predictive task is expected to be a supervised classification problem in which the outcome is whether a constituent makes a donation within a defined future period.
+
+This notebook focuses on exploratory data analysis to understand data quality, donor behavior, engagement patterns, and relationships that may inform later modeling.
+
+This EDA focuses on four questions: whether the source data are reliable enough for modeling, what historical giving patterns are most important, which available engagement sources can be joined safely, and which variables appear useful for predicting future donor retention without introducing leakage.
+
+
+# Data Overview
+
+## Load the Data
+
+```{r load-data}
+# Read each source file from the local project folder.
+# clean_names() standardizes column names so they are easier to reference.
+constituents <- read_csv(
+  "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/Tables/constituents_w_memberships.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+payments <- read_csv(
+  "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/tables/unite_payments.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+soft_credits <- read_csv(
+  "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/Tables/soft_credits.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+legacy_payments <- read_csv(
+  "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/Tables/team_approach_legacy_payments.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+campaign_codes <- read_csv(
+  "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/Tables/campaign_codes.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+campaign_members <- read_csv(
+  "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/Tables/campaign_members.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+passport <- read_csv(
+  "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/Tables/passport_viewing.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+cultivation <- read_csv(
+  "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/Tables/cultivation.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+officer_portfolios <- read_csv(
+  "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/Tables/officer_portfolios.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+```
+
+```{r table-list}
+table_overview <- function(data, table_name) {
+  tibble(
+    table = table_name,
+    rows = nrow(data),
+    columns = ncol(data)
+  )
+}
+all_tables <- list(
+  constituents = constituents,
+  payments = payments,
+  soft_credits = soft_credits,
+  legacy_payments = legacy_payments,
+  campaign_codes = campaign_codes,
+  campaign_members = campaign_members,
+  passport = passport,
+  cultivation = cultivation,
+  officer_portfolios = officer_portfolios
+)
+```
+
+## Dataset Structure
+
+Before joining datasets, it is important to determine what one row represents in each table. Tables at different levels of detail can create unintended duplication when joined.
+
+```{r table-structure}
+# Compare the number of rows and columns across all source tables.
+# This helps identify the level of detail and size of each dataset.
+table_structure <- map2_dfr(
+  all_tables,
+  names(all_tables),
+  table_overview
+)
+
+table_structure
+```
+
+
+## Overall Data Quality
+
+```{r overall-quality}
+# Measure missing data across every source table.
+# This provides a quick view of which datasets may require more caution.
+data_quality_summary <- function(data, table_name) {
+
+  total_cells <- nrow(data) * ncol(data)
+
+  tibble(
+    table = table_name,
+    rows = nrow(data),
+    columns = ncol(data),
+    missing_values = sum(is.na(data)),
+    percent_cells_missing = sum(is.na(data)) / total_cells
+  )
+}
+quality_overview <- map2_dfr(
+  all_tables,
+  names(all_tables),
+  data_quality_summary
+)
+
+quality_overview |>
+  mutate(
+    percent_cells_missing = percent(
+      percent_cells_missing,
+      accuracy = 0.1
+    )
+  )
+```
+
+**What this shows:** The source tables vary considerably in completeness. The payment, soft-credit, Passport, and cultivation tables have little or no missing data, while the constituent table is about 27.6% missing, campaign membership about 24.7%, and legacy payments about 48.1%. This means the payment history is a stronger starting point for modeling, while supporting datasets need more careful feature selection.
+
+
+## Constituent Data
+
+The constituent table is the natural source for donor characteristics and identifiers. Before using it in joins, the constituent key and spouse linkage should be checked directly.
+
+```{r constituent-key-check}
+# Verify whether constituent_id behaves like a one-row-per-constituent key.
+constituent_key_check <- constituents |>
+  summarise(
+    rows = n(),
+    unique_constituent_ids = n_distinct(constituent_id, na.rm = TRUE),
+    missing_constituent_ids = sum(is.na(constituent_id) | constituent_id == ""),
+    duplicate_id_rows = rows - unique_constituent_ids - missing_constituent_ids
+  )
+
+constituent_key_check
+```
+
+**What this shows:** The constituent table contains `r comma(constituent_key_check$rows)` rows and `r comma(constituent_key_check$unique_constituent_ids)` unique non-missing constituent IDs. It has `r comma(constituent_key_check$missing_constituent_ids)` missing IDs and `r comma(constituent_key_check$duplicate_id_rows)` duplicate ID rows. This determines whether `constituent_id` is safe to use as the primary constituent-level join key.
+
+### Individual vs. Household Structure
+
+```{r household-structure}
+# spouse_constituent_id is the only direct household-style relationship field
+# identified in the constituent table.
+household_structure <- constituents |>
+  summarise(
+    constituents = n(),
+    with_spouse_id = sum(
+      !is.na(spouse_constituent_id) &
+        spouse_constituent_id != ""
+    ),
+    pct_with_spouse_id = mean(
+      !is.na(spouse_constituent_id) &
+        spouse_constituent_id != ""
+    )
+  )
+
+household_structure |>
+  mutate(
+    pct_with_spouse_id = percent(
+      pct_with_spouse_id,
+      accuracy = 0.1
+    )
+  )
+```
+
+**What this shows:** `r percent(household_structure$with_spouse_id / household_structure$constituents, accuracy = 0.1)` of constituent rows contain a spouse ID. The file has spouse linkage rather than a dedicated household ID, so household-level modeling would require a documented rule for pairing or grouping related constituents. This EDA therefore keeps the payment analysis at the individual constituent level.
+
+# Giving Behavior
+
+
+## Payment Fields
+
+```{r payment-fields}
+payment_constituent_id_col <- "donor_id"
+payment_date_col <- "credit_date"
+payment_amount_col <- "payment_amount"
+
+tibble(
+  role = c(
+    "Donor ID",
+    "Payment date",
+    "Payment amount"
+  ),
+  column = c(
+    payment_constituent_id_col,
+    payment_date_col,
+    payment_amount_col
+  )
+)
+```
+
+The payment table is treated as a transaction/payment-level source. Counts of rows therefore represent payment records and should not automatically be interpreted as unique gifts or pledges.
+
+### Clean Payment Fields
+
+```{r payments-core}
+# Keep the three payment fields needed for the core giving analysis.
+# Convert IDs, dates, and amounts into consistent formats.
+# Fiscal year is July through June.
+payments_core <- payments |>
+  transmute(
+    constituent_id = as.character(donor_id),
+    payment_date = parse_date_flexible(
+      as.character(credit_date)
+    ),
+    payment_amount = parse_number(
+      as.character(payment_amount)
+    )
+  ) |>
+  mutate(
+    fiscal_year = fiscal_year(payment_date)
+  )
+```
+
+### Payment Data Quality
+
+```{r payment-quality}
+# Check whether the core payment fields contain missing, zero, or negative values.
+payment_quality <- payments_core |>
+  summarise(
+    rows = n(),
+    missing_constituent_id = sum(
+      is.na(constituent_id) |
+        constituent_id == ""
+    ),
+    unparsed_dates = sum(is.na(payment_date)),
+    missing_amount = sum(is.na(payment_amount)),
+    zero_amount = sum(
+      payment_amount == 0,
+      na.rm = TRUE
+    ),
+    negative_amount = sum(
+      payment_amount < 0,
+      na.rm = TRUE
+    )
+  )
+
+payment_quality
+```
+
+**What this shows:** The core payment data are very clean. There are no missing donor IDs, payment dates, or payment amounts, and no negative payment amounts. This makes the payment table a reliable source for creating historical giving features.
+
+### Payment Amount Distribution
+
+```{r payment-distribution-summary}
+# Summarize the distribution of payment amounts using percentiles.
+# Percentiles are useful because a small number of large gifts can distort the mean.
+payments_core |>
+  filter(!is.na(payment_amount)) |>
+  summarise(
+    n = n(),
+    min = min(payment_amount),
+    p01 = quantile(payment_amount, 0.01),
+    p25 = quantile(payment_amount, 0.25),
+    median = median(payment_amount),
+    mean = mean(payment_amount),
+    p75 = quantile(payment_amount, 0.75),
+    p95 = quantile(payment_amount, 0.95),
+    p99 = quantile(payment_amount, 0.99),
+    max = max(payment_amount)
+  )
+```
+
+**What this shows:** Most payments are small, but a small number of gifts are much larger. The median payment is $6 and the mean is about $11.66, while the maximum is $73,360. Because the mean is pulled upward by large gifts, medians and percentiles are more representative of typical giving behavior.
+
+```{r payment-log-hist}
+# Plot positive payment amounts on a log scale.
+# The log scale makes both small and very large gifts easier to see.
+payments_core |>
+  filter(payment_amount > 0) |>
+  ggplot(aes(x = payment_amount)) +
+  geom_histogram(bins = 60) +
+  scale_x_log10(labels = dollar) +
+  labs(
+    title = "Distribution of Positive Payment Amounts",
+    subtitle = "Log scale used because donation amounts may be right-skewed",
+    x = "Payment amount",
+    y = "Number of payments"
+  ) +
+  theme_minimal()
+```
+
+**What this shows:** The distribution is strongly right-skewed. Most payments are clustered at relatively low dollar amounts, with a long tail of larger gifts. This supports using log scales, medians, and grouped donor-value measures instead of relying only on averages.
+
+
+### Giving by Fiscal Year
+
+```{r fiscal-year-summary}
+# Aggregate payments by fiscal year to compare participation and giving over time.
+fy_summary <- payments_core |>
+  filter(
+    !is.na(fiscal_year),
+    !is.na(payment_amount)
+  ) |>
+  group_by(fiscal_year) |>
+  summarise(
+    payment_rows = n(),
+    unique_constituents = n_distinct(constituent_id),
+    positive_revenue = sum(
+      if_else(
+        payment_amount > 0,
+        payment_amount,
+        0
+      ),
+      na.rm = TRUE
+    ),
+    net_amount = sum(
+      payment_amount,
+      na.rm = TRUE
+    ),
+    median_payment = median(
+      payment_amount[payment_amount > 0],
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  arrange(fiscal_year)
+
+fy_summary
+```
+
+**What this shows:** Giving activity generally increased over the observed period. Unique paying constituents rose from about 30,820 in FY2021 to 38,166 in FY2026, while positive payment value increased from roughly $3.0 million to $4.27 million. The median payment stayed at $6, so the growth appears to come from more participation, more payment activity, and/or larger gifts at the upper end rather than a change in the typical payment.
+
+```{r fiscal-year-plots}
+# Plot donor participation and total positive giving by fiscal year.
+p1 <- fy_summary |>
+  ggplot(
+    aes(
+      fiscal_year,
+      unique_constituents
+    )
+  ) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Active Paying Constituents by Fiscal Year",
+    x = "Fiscal year",
+    y = "Unique constituents"
+  ) +
+  theme_minimal()
+
+p2 <- fy_summary |>
+  ggplot(
+    aes(
+      fiscal_year,
+      positive_revenue
+    )
+  ) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = dollar) +
+  labs(
+    title = "Positive Payment Value by Fiscal Year",
+    x = "Fiscal year",
+    y = "Positive payment value"
+  ) +
+  theme_minimal()
+
+p1 / p2
+```
+
+**What this shows:** Both donor participation and total giving trend upward overall, with the largest levels appearing in FY2026. The similar direction of these two measures suggests that growth in the donor base is contributing to fundraising growth.
+
+### Duplicate Payment Check
+
+```{r exact-payment-duplicates}
+# Check for exact duplicate payment rows before using payments for modeling.
+exact_payment_duplicates <- payments |>
+  janitor::get_dupes()
+
+cat(
+  "Exact duplicate rows found:",
+  nrow(exact_payment_duplicates),
+  "\n"
+)
+```
+
+**What this shows:** No exact duplicate payment rows were found. This reduces concern that total giving or gift frequency is being artificially inflated by duplicated transactions.
+
+## Donor-Level Giving
+
+```{r donor-total-giving}
+# Collapse transaction-level payments into one historical record per donor.
+donor_total_giving <- payments_core |>
+  filter(
+    !is.na(constituent_id),
+    constituent_id != "",
+    payment_amount > 0
+  ) |>
+  group_by(constituent_id) |>
+  summarise(
+    total_given = sum(payment_amount),
+    positive_payments = n(),
+    median_payment = median(payment_amount),
+    first_payment_date = min(
+      payment_date,
+      na.rm = TRUE
+    ),
+    last_payment_date = max(
+      payment_date,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+```
+
+### Giving Concentration
+
+```{r giving-concentration}
+# Rank donors by total historical giving to measure how concentrated donations are.
+donor_giving_ranked <- donor_total_giving |>
+  arrange(desc(total_given)) |>
+  mutate(
+    donor_rank = row_number(),
+    donor_pct = donor_rank / n(),
+    cumulative_dollars = cumsum(total_given),
+    cumulative_pct = cumulative_dollars / sum(total_given)
+  )
+```
+
+```{r concentration-summary}
+donor_giving_ranked |>
+  summarise(
+    donors = n(),
+    top_1_pct_share = sum(
+      total_given[donor_pct <= 0.01]
+    ) / sum(total_given),
+    top_10_pct_share = sum(
+      total_given[donor_pct <= 0.10]
+    ) / sum(total_given)
+  ) |>
+  mutate(
+    across(
+      contains("share"),
+      ~ percent(.x, accuracy = 0.1)
+    )
+  )
+```
+
+**What this shows:** Giving is concentrated among a relatively small portion of donors. The top 1% account for about 17.5% of historical giving, while the top 10% account for about 47.6%. This suggests donor-value segmentation may be useful for fundraising strategy.
+
+```{r concentration-curve}
+donor_giving_ranked |>
+  ggplot(
+    aes(
+      x = donor_pct,
+      y = cumulative_pct
+    )
+  ) +
+  geom_line() +
+  scale_x_continuous(labels = percent) +
+  scale_y_continuous(labels = percent) +
+  labs(
+    title = "Concentration of Historical Giving",
+    x = "Cumulative share of donors",
+    y = "Cumulative share of giving"
+  ) +
+  theme_minimal()
+```
+
+**What this shows:** The concentration curve reinforces that donor value is unevenly distributed. A smaller group of donors contributes a disproportionately large share of total historical giving.
+
+### Donor-Fiscal-Year Giving History
+
+```{r donor-year}
+# Create one record per donor per fiscal year.
+# This becomes the foundation for exploring future-year giving.
+donor_year <- payments_core |>
+  filter(
+    !is.na(constituent_id),
+    constituent_id != "",
+    !is.na(fiscal_year)
+  ) |>
+  group_by(
+    constituent_id,
+    fiscal_year
+  ) |>
+  summarise(
+    payment_count = n(),
+    positive_payment_count = sum(
+      payment_amount > 0,
+      na.rm = TRUE
+    ),
+    positive_amount = sum(
+      if_else(
+        payment_amount > 0,
+        payment_amount,
+        0
+      ),
+      na.rm = TRUE
+    ),
+    net_amount = sum(
+      payment_amount,
+      na.rm = TRUE
+    ),
+    gave_this_year = positive_amount > 0,
+    .groups = "drop"
+  )
+```
+
+# Engagement and Supporting Data
+
+The supporting sources may add information beyond payment history, but they differ in granularity and joinability. These tables are reviewed for coverage, usable keys, and risks before any predictive merge.
+
+## Campaign Data
+
+```{r campaign-summary}
+# Campaign records are linked directly to constituent_id.
+# campaign_name is used because campaign_members does not contain campaign_id.
+campaign_summary <- campaign_members |>
+  summarise(
+    records = n(),
+    constituents = n_distinct(constituent_id, na.rm = TRUE),
+    campaign_names = n_distinct(campaign_name, na.rm = TRUE),
+    marketing_codes = n_distinct(marketing_code, na.rm = TRUE)
+  )
+
+campaign_summary
+```
+
+```{r campaign-activity}
+# Aggregate campaign exposure to one row per constituent before joining.
+campaign_activity <- campaign_members |>
+  filter(
+    !is.na(constituent_id),
+    constituent_id != ""
+  ) |>
+  group_by(constituent_id) |>
+  summarise(
+    campaign_records = n(),
+    unique_campaigns = n_distinct(campaign_name, na.rm = TRUE),
+    unique_marketing_codes = n_distinct(marketing_code, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+audit_join(
+  donor_total_giving,
+  campaign_activity,
+  by = "constituent_id"
+)
+```
+
+**What this shows:** Campaign participation can be linked to donors, but the event-level file must first be aggregated to the constituent level to avoid multiplying payment or donor rows. Campaign exposure is a reasonable candidate feature, but response fields must be aligned to the prediction date to avoid leakage.
+
+## Cultivation Activity
+
+```{r cultivation-summary}
+# Review the small set of cultivation flags and portfolio identifiers.
+cultivation |>
+  count(contacted, sort = TRUE)
+
+cultivation |>
+  count(holdout, sort = TRUE)
+
+cultivation |>
+  count(program_adopted, sort = TRUE)
+```
+
+**What this shows:** Cultivation contains useful experimental or outreach indicators, but its key is `synthetic_id`, not `constituent_id`. Without a documented crosswalk, this table cannot be safely merged into the donor-level prediction panel. This is an important limitation rather than a missing-data problem.
+
+## Passport and Programming Engagement
+
+```{r passport-summary}
+# Summarize Passport coverage and viewing intensity.
+passport_summary <- passport |>
+  summarise(
+    rows = n(),
+    constituents = n_distinct(constituent_id, na.rm = TRUE),
+    fiscal_years = n_distinct(fiscal_year, na.rm = TRUE),
+    genres = n_distinct(genre, na.rm = TRUE),
+    median_titles_viewed = median(titles_viewed, na.rm = TRUE),
+    median_percent_watched = median(mean_percent_watched, na.rm = TRUE)
+  )
+
+passport_summary
+```
+
+```{r passport-genres}
+# Genre counts show which programming categories have the most viewing records.
+passport |>
+  count(genre, sort = TRUE)
+```
+
+**What this shows:** Passport engagement is directly linkable by `constituent_id` and has a fiscal-year field, making it one of the stronger supporting sources for later time-aligned feature engineering. Viewing behavior should still be restricted to activity observed before the prediction cutoff.
+
+## Officer Portfolio Data
+
+```{r officer-summary}
+# This is a small portfolio-to-officer reference table rather than a donor-level table.
+officer_portfolios
+```
+
+**What this shows:** Officer portfolio data contain only a small number of portfolio assignments. They may provide context when joined through cultivation portfolio IDs, but they should not be treated as donor-level observations on their own.
+
+## Soft Credits
+
+```{r soft-credit-summary}
+# Soft credits are complete and have a constituent identifier,
+# but they represent recognition/attribution rather than new revenue.
+data_quality_summary(
+  soft_credits,
+  "soft_credits"
+)
+
+tibble(
+  rows = nrow(soft_credits),
+  unique_soft_credit_constituents =
+    n_distinct(
+      soft_credits$soft_credit_constituent_id,
+      na.rm = TRUE
+    )
+)
+```
+
+**What this shows:** Soft-credit records are structurally clean, but they should not simply be added to hard-credit payment totals because they may represent the same underlying contribution credited to another person or organization.
+
+## Legacy Payment Data
+
+```{r legacy-summary}
+# Keep the legacy review compact because the table has many sparse fields.
+tibble(
+  rows = nrow(legacy_payments),
+  columns = ncol(legacy_payments),
+  missing_cells = sum(is.na(legacy_payments)),
+  percent_cells_missing =
+    sum(is.na(legacy_payments)) /
+    (nrow(legacy_payments) * ncol(legacy_payments)),
+  constituent_id_fields = sum(
+    str_detect(
+      names(legacy_payments),
+      "^constituent_id_"
+    )
+  )
+) |>
+  mutate(
+    percent_cells_missing = percent(
+      percent_cells_missing,
+      accuracy = 0.1
+    )
+  )
+```
+
+**What this shows:** Legacy payments have the highest overall missingness and can contain as many as seven constituent ID fields on a record. That structure creates substantial attribution and duplication risk, so the legacy table should not be combined with current payments until the household and crediting rules are understood.
+
+## Historical Coverage
+
+```{r date-fields-all}
+# Identify fields that can be used to align each source to a fiscal-year prediction cutoff.
+imap(
+  all_tables,
+  ~ find_date_cols(.x)
+)
+```
+
+**What this shows:** Most sources contain either a date or fiscal-year field, which makes time-aware feature engineering possible. The prediction design should use only information available on or before the chosen cutoff date.
+
+
+## Historical Giving Patterns
+
+Relationships identified in this notebook should be described as associations, not causal effects.
+
+
+```{r donor-frequency}
+# Group donors by historical gift frequency and compare total giving across groups.
+donor_total_giving |>
+  mutate(
+    payment_count_group = case_when(
+      positive_payments == 1 ~ "1 payment",
+      positive_payments <= 3 ~ "2-3 payments",
+      positive_payments <= 10 ~ "4-10 payments",
+      TRUE ~ "11+ payments"
+    )
+  ) |>
+  group_by(payment_count_group) |>
+  summarise(
+    donors = n(),
+    median_total_given = median(total_given),
+    mean_total_given = mean(total_given),
+    .groups = "drop"
+  )
+```
+
+**What this shows:** Donors with more positive payment records also tend to have substantially higher total giving. Median historical giving rises from $9 for donors with one positive payment record to $254 for donors with 11 or more. Because the table is payment-level, this should be interpreted as payment frequency rather than a verified count of unique gifts or pledges.
+
+## Exploratory Future Donation Target
+
+The exploratory outcome is whether a prior donor gives again in the next fiscal year. The panel begins with each donor's first recorded positive payment, so it evaluates **retention/reactivation among prior donors**, not acquisition among constituents who have never donated. Features in this section are assumed to be measured at the end of the current fiscal year and used to predict the following fiscal year. This is an exploratory target definition for EDA and should not be treated as the final business outcome until PBS Utah confirms the prediction population and window.
+
+### First Giving Fiscal Year
+
+```{r donor-first-year}
+fy_range <- range(
+  donor_year$fiscal_year,
+  na.rm = TRUE
+)
+
+donor_first_year <- donor_year |>
+  filter(gave_this_year) |>
+  group_by(constituent_id) |>
+  summarise(
+    first_giving_fy = min(fiscal_year),
+    .groups = "drop"
+  )
+```
+
+### Donor-Fiscal-Year Panel
+
+```{r complete-panel}
+# Build a complete donor-by-year panel after each donor's first giving year.
+# Missing donor-years are treated as years with no giving.
+# lead() creates the exploratory outcome: whether the donor gives next fiscal year.
+complete_panel <- tidyr::crossing(
+  constituent_id = donor_first_year$constituent_id,
+  fiscal_year = seq(
+    fy_range[1],
+    fy_range[2]
+  )
+) |>
+  left_join(
+    donor_first_year,
+    by = "constituent_id"
+  ) |>
+  filter(
+    fiscal_year >= first_giving_fy
+  ) |>
+  left_join(
+    donor_year,
+    by = c(
+      "constituent_id",
+      "fiscal_year"
+    )
+  ) |>
+  mutate(
+    payment_count = replace_na(
+      payment_count,
+      0L
+    ),
+    positive_payment_count = replace_na(
+      positive_payment_count,
+      0L
+    ),
+    positive_amount = replace_na(
+      positive_amount,
+      0
+    ),
+    net_amount = replace_na(
+      net_amount,
+      0
+    ),
+    gave_this_year = replace_na(
+      gave_this_year,
+      FALSE
+    )
+  ) |>
+  arrange(
+    constituent_id,
+    fiscal_year
+  ) |>
+  group_by(constituent_id) |>
+  mutate(
+    gave_next_fy = lead(
+      gave_this_year
+    ),
+    next_fy_positive_amount = lead(
+      positive_amount
+    )
+  ) |>
+  ungroup() |>
+  filter(
+    fiscal_year <
+      max(
+        fiscal_year,
+        na.rm = TRUE
+      )
+  )
+```
+
+### Target Balance
+
+```{r target-balance}
+# Check whether the exploratory next-year giving outcome is balanced enough for classification.
+target_balance <- complete_panel |>
+  filter(!is.na(gave_next_fy)) |>
+  count(gave_next_fy) |>
+  mutate(
+    pct = n / sum(n),
+    label = if_else(
+      gave_next_fy,
+      "Gave next FY",
+      "Did not give next FY"
+    )
+  )
+
+target_balance
+```
+
+**What this shows:** Within this prior-donor panel, the exploratory next-year outcome is reasonably balanced: about 54.9% of donor-year observations gave in the following fiscal year and about 45.1% did not. This balance is favorable for a retention/reactivation classification model, but it should not be generalized to all constituents.
+
+```{r target-balance-plot}
+target_balance |>
+  ggplot(
+    aes(
+      x = label,
+      y = pct
+    )
+  ) +
+  geom_col() +
+  geom_text(
+    aes(
+      label = percent(
+        pct,
+        accuracy = 0.1
+      )
+    ),
+    vjust = -0.4
+  ) +
+  scale_y_continuous(
+    labels = percent,
+    limits = c(
+      0,
+      max(target_balance$pct) * 1.15
+    )
+  ) +
+  labs(
+    title = "Class Balance of the Exploratory Future-Giving Outcome",
+    x = NULL,
+    y = "Share of donor-year observations"
+  ) +
+  theme_minimal()
+```
+
+### Historical Giving Features
+
+```{r historical-features}
+historical_panel <- complete_panel |>
+  arrange(
+    constituent_id,
+    fiscal_year
+  ) |>
+  group_by(constituent_id) |>
+  mutate(
+    prior_year_giver = lag(
+      gave_this_year,
+      1,
+      default = FALSE
+    ),
+    prior_year_amount = lag(
+      positive_amount,
+      1,
+      default = 0
+    ),
+    lifetime_amount_to_date = cumsum(
+      positive_amount
+    ),
+    lifetime_gifts_to_date = cumsum(
+      positive_payment_count
+    ),
+    years_since_first_gift =
+      fiscal_year - first_giving_fy,
+    giving_years_to_date = cumsum(
+      gave_this_year
+    ),
+    amount_last_2_years =
+      positive_amount +
+      lag(
+        positive_amount,
+        1,
+        default = 0
+      ),
+    amount_last_3_years =
+      positive_amount +
+      lag(
+        positive_amount,
+        1,
+        default = 0
+      ) +
+      lag(
+        positive_amount,
+        2,
+        default = 0
+      )
+  ) |>
+  ungroup()
+```
+
+### Recent Giving and Future Giving
+
+```{r current-giving-target}
+# Compare next-year giving rates for donors who did and did not give in the current year.
+historical_panel |>
+  filter(!is.na(gave_next_fy)) |>
+  group_by(gave_this_year) |>
+  summarise(
+    n = n(),
+    next_year_give_rate = mean(
+      gave_next_fy
+    ),
+    .groups = "drop"
+  )
+```
+
+```{r current-giving-target-plot}
+historical_panel |>
+  filter(!is.na(gave_next_fy)) |>
+  group_by(gave_this_year) |>
+  summarise(
+    next_year_give_rate = mean(
+      gave_next_fy
+    ),
+    n = n(),
+    .groups = "drop"
+  ) |>
+  ggplot(
+    aes(
+      x = if_else(
+        gave_this_year,
+        "Gave this FY",
+        "No gift this FY"
+      ),
+      y = next_year_give_rate
+    )
+  ) +
+  geom_col() +
+  scale_y_continuous(
+    labels = percent
+  ) +
+  labs(
+    title = "Exploratory Future Giving by Current-Year Giving Status",
+    x = NULL,
+    y = "Probability of giving next fiscal year"
+  ) +
+  theme_minimal()
+```
+
+**What this shows:** Recent giving is the strongest relationship identified in the EDA. Donors who gave in the current fiscal year gave again the next year about 77.7% of the time, compared with only about 3.3% among those who did not give in the current year. This makes recent giving status a strong candidate predictor.
+
+### Giving Frequency and Future Giving
+
+```{r frequency-target}
+historical_panel |>
+  filter(!is.na(gave_next_fy)) |>
+  mutate(
+    giving_year_bucket = case_when(
+      giving_years_to_date == 1 ~ "1",
+      giving_years_to_date == 2 ~ "2",
+      giving_years_to_date == 3 ~ "3",
+      giving_years_to_date >= 4 ~ "4+"
+    )
+  ) |>
+  group_by(giving_year_bucket) |>
+  summarise(
+    n = n(),
+    next_year_give_rate = mean(
+      gave_next_fy
+    ),
+    .groups = "drop"
+  ) |>
+  ggplot(
+    aes(
+      x = giving_year_bucket,
+      y = next_year_give_rate
+    )
+  ) +
+  geom_col() +
+  scale_y_continuous(
+    labels = percent
+  ) +
+  labs(
+    title = "Future Giving by Number of Giving Years to Date",
+    x = "Giving years through current fiscal year",
+    y = "Probability of giving next fiscal year"
+  ) +
+  theme_minimal()
+```
+
+**What this shows:** A history of repeated giving is associated with stronger donor value and future retention. Frequency should therefore be included as a historical behavior feature, while still being calculated only from information available before the prediction period.
+
+### Historical Value and Future Giving
+
+```{r monetary-target}
+# Divide donors into historical-giving groups and compare their next-year giving rates.
+monetary_analysis <- historical_panel |>
+  filter(
+    !is.na(gave_next_fy),
+    lifetime_amount_to_date > 0
+  ) |>
+  mutate(
+    monetary_quintile = ntile(
+      lifetime_amount_to_date,
+      5
+    )
+  ) |>
+  group_by(monetary_quintile) |>
+  summarise(
+    n = n(),
+    median_lifetime_amount = median(
+      lifetime_amount_to_date
+    ),
+    next_year_give_rate = mean(
+      gave_next_fy
+    ),
+    .groups = "drop"
+  )
+
+monetary_analysis
+```
+
+```{r monetary-target-plot}
+monetary_analysis |>
+  ggplot(
+    aes(
+      x = factor(monetary_quintile),
+      y = next_year_give_rate
+    )
+  ) +
+  geom_col() +
+  scale_y_continuous(
+    labels = percent
+  ) +
+  labs(
+    title = "Future Giving by Historical Monetary Quintile",
+    x = "Historical giving quintile",
+    y = "Probability of giving next fiscal year"
+  ) +
+  theme_minimal()
+```
+
+**What this shows:** Historical donor value has a clear relationship with future giving. The next-year giving rate rises from about 23.0% in the lowest lifetime-giving group to about 77.0% in the highest group. Historical monetary value therefore appears to contain useful predictive information beyond a simple donor/non-donor flag.
+
+### Cohort and Retention
+
+```{r cohort-retention}
+cohort_retention <- historical_panel |>
+  filter(!is.na(gave_next_fy)) |>
+  mutate(
+    tenure =
+      fiscal_year -
+      first_giving_fy
+  ) |>
+  group_by(
+    first_giving_fy,
+    tenure
+  ) |>
+  summarise(
+    n = n(),
+    next_year_give_rate = mean(
+      gave_next_fy
+    ),
+    .groups = "drop"
+  ) |>
+  filter(n >= 25)
+```
+
+```{r cohort-retention-plot}
+cohort_retention |>
+  ggplot(
+    aes(
+      x = tenure,
+      y = first_giving_fy,
+      fill = next_year_give_rate
+    )
+  ) +
+  geom_tile() +
+  scale_fill_viridis_c(
+    labels = percent
+  ) +
+  labs(
+    title = "Next-Year Giving Rate by Acquisition Cohort and Tenure",
+    x = "Years since first giving fiscal year",
+    y = "First giving fiscal year",
+    fill = "Next-FY\ngive rate"
+  ) +
+  theme_minimal()
+```
+
+**What this shows:** The cohort view is a diagnostic for whether next-year retention changes with donor tenure or acquisition year. Any large cohort differences should be validated before being used as model features because they may reflect changes in data coverage, fundraising programs, or donor acquisition strategy rather than stable donor behavior.
+
+# Modeling Considerations
+
+## Potential Target Leakage
+
+```{r leakage-audit}
+# Flag constituent fields whose names suggest they may reflect a current snapshot
+# or information accumulated after the prediction date.
+leakage_keywords <- c(
+  "snapshot",
+  "current",
+  "sustainer",
+  "major",
+  "class",
+  "age",
+  "portfolio",
+  "officer",
+  "status",
+  "lifetime",
+  "last",
+  "latest"
+)
+
+potential_snapshot_fields <- names(constituents)[
+  str_detect(
+    names(constituents),
+    paste(
+      leakage_keywords,
+      collapse = "|"
+    )
+  )
+]
+
+tibble(
+  potential_field_to_review =
+    potential_snapshot_fields
+)
+```
+
+**What this shows:** Fields such as lifetime fundraising, major-donor class, sustainer status, latest degree information, and current status variables may be useful, but only if their values are reconstructed as they were known at the prediction cutoff. Using present-day snapshot values to predict earlier years would leak future information into the model.
+
+## Areas Not Pursued Further
+
+Several useful-looking paths were intentionally not pushed further in this EDA because the data structure does not yet support a clean interpretation:
+
+- Cultivation activity uses `synthetic_id` instead of the donor `constituent_id`, so it needs a verified crosswalk before donor-level analysis.
+- Soft credits were not added to payment totals because they may duplicate the same underlying contribution already represented by a hard credit.
+- Legacy payments were not merged into current payments because the table is highly sparse and allows multiple constituent IDs per record, creating attribution and duplication risk.
+- The exploratory future-giving panel excludes constituents who have never made a recorded positive payment, so it addresses donor retention/reactivation rather than new-donor acquisition.
+- Supporting engagement variables were not treated as causal. Campaign participation, Passport viewing, and staff assignment may reflect prior targeting decisions as well as donor interest.
+
+These are not failures of the EDA; they identify data-definition questions that should be resolved before model construction.
+
+## Modeling Implications
+
+The EDA supports a clear baseline modeling strategy. A first model should use only time-safe historical payment features such as current-year giving status, prior giving activity, cumulative payment value, payment frequency, and donor tenure. Recent giving status is especially strong: in the exploratory panel, donors who gave in the current fiscal year gave again the next year about 77.7% of the time, compared with about 3.3% among donors with no payment in the current year.
+
+Historical monetary value also has a monotonic relationship with retention: next-year giving rises from about 23.0% in the lowest historical-value quintile to about 77.0% in the highest. This makes payment history an appropriate benchmark. Campaign and Passport features should then be added incrementally to test whether they improve predictive performance beyond that baseline.
+
+Because the data contain repeated fiscal-year observations for the same donors, model validation should preserve time order rather than randomly splitting donor-year rows. A time-based holdout better represents the real use case of predicting future giving from information available in earlier periods. If the final business objective includes acquiring never-donors, a separate constituent-level target and feature design will be needed.
+
+# Reproducibility
+
+```{r session-info}
+sessionInfo()
+```

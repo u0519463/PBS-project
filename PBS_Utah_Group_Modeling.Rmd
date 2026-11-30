@@ -1,0 +1,1699 @@
+---
+title: "PBS Utah Donor Prediction"
+subtitle: "Group modeling notebook: renewal, major-donor crossing, and growth opportunities"
+author: "Heidi Hatch"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float:
+      collapsed: true
+    number_sections: true
+    code_folding: hide
+    theme: default
+    highlight: tango
+    mathjax: null
+    self_contained: true
+---
+
+```{css, echo = FALSE}
+/* ---- Page design: system font, quiet rules, readable tables ---- */
+:root { --ink: #1d1d1b; --ink-2: #52514e; --rule: #e3e2dc; --tint: #f6f5f1; --accent: #2a78d6; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+       color: var(--ink); line-height: 1.6; font-size: 15.5px; }
+.main-container { max-width: 1060px; }
+h1, h2, h3, h4 { font-family: inherit; font-weight: 650; letter-spacing: -0.01em; color: var(--ink); }
+h1.title { font-size: 34px; margin-top: 24px; }
+h3.subtitle { color: var(--ink-2); font-weight: 400; font-size: 18px; margin-top: 4px; }
+h4.author, h4.date { color: var(--ink-2); font-weight: 400; font-size: 14px; margin: 2px 0; }
+h1 { font-size: 27px; margin-top: 44px; padding-bottom: 6px; border-bottom: 1px solid var(--rule); }
+h2 { font-size: 21px; margin-top: 30px; }
+.header-section-number { color: var(--accent); margin-right: .25rem; }
+p, li { max-width: 760px; }
+a { color: var(--accent); }
+.nbtable { font-size: 13px; font-variant-numeric: tabular-nums; width: auto; min-width: 55%;
+           margin: 4px 0 24px; border-collapse: collapse; }
+.nbtable caption { caption-side: top; text-align: left; color: var(--ink-2); font-weight: 600;
+                   font-size: 14px; padding: 0 0 6px 0; }
+.nbtable th { background: var(--tint); font-weight: 600; color: var(--ink); vertical-align: bottom;
+              border-bottom: 2px solid #d4d3cc !important; white-space: normal; min-width: 70px; }
+.nbtable th, .nbtable td { padding: 6px 11px !important; border-top: none !important; }
+.nbtable td { border-bottom: 1px solid var(--rule); }
+.nbtable .num { text-align: right; }
+.nbtable td.num { white-space: nowrap; }
+.nbtable tbody tr:hover td { background: #fbfaf7; }
+pre { border-radius: 6px; font-size: 12.5px; }
+pre:not(.r) { background: var(--tint); border: none; border-left: 3px solid var(--accent); }
+.btn-default.btn-xs { color: #77766f; border-color: var(--rule); }
+.callout { border: 1px solid var(--rule); border-left: 5px solid var(--accent); border-radius: 6px;
+           padding: 14px 18px 6px; margin: 20px 0 26px; background: #fcfcfa; }
+.callout.tip { border-left-color: #1baf7a; }
+.callout-title { font-weight: 650; font-size: 16px; margin-bottom: 6px; color: var(--ink); }
+#TOC { font-size: 13px; }
+.tocify .list-group-item { padding: 7px 12px; line-height: 1.35; }
+.tocify { border: none; }
+.list-group-item.active, .list-group-item.active:hover { background-color: var(--accent); border-color: var(--accent); }
+img { margin: 6px 0 16px; }
+```
+
+```{r setup, include = FALSE}
+# ---------------------------------------------------------------------------
+# Libraries, paths and global settings
+# ---------------------------------------------------------------------------
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 4.4, dpi = 110, fig.align = "center")
+
+suppressPackageStartupMessages({
+  library(dplyr)      # data manipulation
+  library(tidyr)      # reshaping
+  library(readr)      # fast CSV reading
+  library(purrr)      # iteration helpers
+  library(ggplot2)    # graphics
+  library(scales)     # axis formatting
+  library(rpart)      # decision trees
+  library(glmnet)     # penalized logistic regression
+  library(ranger)     # random forests
+  library(xgboost)    # gradient boosting
+})
+
+# Folder holding the nine PBS Utah CSV files. Set the PBS_DATA_DIR environment
+# variable to override without editing the notebook.
+data_dir <- Sys.getenv("PBS_DATA_DIR", "/Users/heidihatch/Desktop/Final project Heidi/donor_prediction_capstone_project/tables")
+
+SEED      <- 6813                       # one seed for every random step
+SNAPSHOTS <- 2021:2025                  # snapshot fiscal years t (target is FY t + 1)
+N_THREADS <- max(1, parallel::detectCores())
+set.seed(SEED)
+
+# ---- Chart style: one validated categorical palette, recessive axes and grid.
+PALETTE <- c("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4",
+             "#008300", "#6250d6", "#e34948")
+INK <- "#1d1d1b"; INK2 <- "#52514e"; GRID <- "#e6e5e0"
+
+theme_set(
+  theme_minimal(base_size = 11) +
+    theme(plot.title = element_text(face = "bold", size = 12.5, colour = INK,
+                                    margin = margin(b = 8)),
+          plot.title.position = "plot",
+          axis.title = element_text(colour = INK2, size = 10),
+          axis.text = element_text(colour = INK2),
+          axis.line.x = element_line(colour = "#b9b8b1", linewidth = 0.4),
+          panel.grid.minor = element_blank(),
+          panel.grid.major.x = element_blank(),
+          panel.grid.major.y = element_line(colour = GRID, linewidth = 0.4),
+          legend.title = element_blank(),
+          legend.text = element_text(colour = INK2, size = 9),
+          legend.position = "top", legend.justification = "left",
+          strip.text = element_text(face = "bold", size = 11, hjust = 0, colour = INK))
+)
+
+# ---- Number formatting used in tables and in the text.
+fmt_pct <- function(x, d = 1) ifelse(is.na(x), "—", paste0(formatC(100 * x, format = "f", digits = d), "%"))
+fmt_dol <- function(x) ifelse(is.na(x), "—", paste0(ifelse(x < 0, "-$", "$"),
+                                                     formatC(abs(x), format = "f", digits = 0, big.mark = ",")))
+fmt_int <- function(x) ifelse(is.na(x), "—", formatC(round(x), format = "d", big.mark = ","))
+fmt_dec <- function(x, d = 3) ifelse(is.na(x), "—", formatC(x, format = "f", digits = d))
+fmt_pts <- function(x) ifelse(is.na(x), "—", sprintf("%+.1f pts", 100 * x))
+pc <- fmt_pct; d3 <- fmt_dec; dl <- fmt_dol; cm <- fmt_int    # short aliases for inline text
+k  <- function(x, to = 1000) formatC(round(x / to) * to, format = "d", big.mark = ",")
+r3 <- function(x) {                                    # range of values, 3 decimals
+  lo <- fmt_dec(min(x)); hi <- fmt_dec(max(x)); if (lo == hi) lo else paste0(lo, "–", hi)
+}
+
+# ---- Table display: readable headers, formatted numbers, no row names.
+WORDS <- c(roc = "ROC", auc = "AUC", pr = "PR", cv = "CV", fy = "FY", rfm = "RFM",
+           ev = "EV", ci = "CI", sd = "SD", eda = "EDA", daf = "DAF")
+nice_name <- function(x) {
+  if (grepl("^top1000_", x)) return(paste0("Top 1,000 (", sub("top1000_", "", x), ")"))
+  w <- strsplit(gsub("_", " ", x), " ")[[1]]
+  w <- ifelse(tolower(w) %in% names(WORDS), WORDS[tolower(w)], w)
+  out <- paste(w, collapse = " ")
+  paste0(toupper(substring(out, 1, 1)), substring(out, 2))
+}
+NUM_RX <- "^[-+−]?\\$?[-+]?[0-9,]*\\.?[0-9]+%?( pts)?$"
+
+show_table <- function(df, caption = NULL, names = NULL, pct = NULL, pct2 = NULL,
+                       money = NULL, ints = NULL, dec = NULL, dec4 = NULL,
+                       dec1 = NULL, pts = NULL) {
+  df <- as.data.frame(df, stringsAsFactors = FALSE, check.names = FALSE)
+  rownames(df) <- NULL
+  for (c in pct)   df[[c]] <- fmt_pct(df[[c]])
+  for (c in pct2)  df[[c]] <- fmt_pct(df[[c]], 2)
+  for (c in money) df[[c]] <- fmt_dol(df[[c]])
+  for (c in ints)  df[[c]] <- fmt_int(df[[c]])
+  for (c in dec)   df[[c]] <- fmt_dec(df[[c]], 3)
+  for (c in dec4)  df[[c]] <- fmt_dec(df[[c]], 4)
+  for (c in dec1)  df[[c]] <- fmt_dec(df[[c]], 1)
+  for (c in pts)   df[[c]] <- fmt_pts(df[[c]])
+  df[] <- lapply(df, function(v) ifelse(is.na(v), "—", as.character(v)))
+  is_num <- vapply(df, function(v) all(grepl(NUM_RX, v) | v == "—") && any(v != "—"), logical(1))
+  labels <- vapply(names(df), function(n) if (!is.null(names) && n %in% names(names)) names[[n]] else nice_name(n), "")
+  esc <- htmltools::htmlEscape
+  cls <- ifelse(is_num, ' class="num"', "")
+  head <- paste0("<th", cls, ">", esc(labels), "</th>", collapse = "")
+  body <- paste0(apply(df, 1, function(r) paste0("<tr>", paste0("<td", cls, ">", esc(r), "</td>", collapse = ""), "</tr>")), collapse = "")
+  cap <- if (is.null(caption)) "" else paste0("<caption>", esc(caption), "</caption>")
+  html <- paste0('<table class="table nbtable">', cap, "<thead><tr>", head,
+                 "</tr></thead><tbody>", body, "</tbody></table>")
+  # Escape "$" so pandoc never treats a pair of dollar signs as LaTeX math.
+  knitr::asis_output(gsub("$", "&#36;", html, fixed = TRUE))
+}
+```
+
+# Summary {.unnumbered}
+
+<div class="callout">
+<div class="callout-title">Key findings</div>
+
+* **Data.** The nine tables in the sponsor's repository are byte-for-byte identical to the files used in the EDA. The repository's data dictionary added rules we now follow: clean with link and copy-row checks rather than ID prefixes, and count donor-advised-fund (DAF) and other soft-credited gifts once as the person's giving. We also fixed an error in the EDA's sustainer flag that had left about 20,000 near-certain renewers per year in the modeling population.
+* **Renewal model.** A penalized (lasso) logistic regression beats a strong recency–frequency–monetary (RFM) benchmark in every out-of-time fold (ROC AUC 0.819 versus 0.812) and on the untouched FY2026 test year (0.787 versus 0.783; PR AUC 0.428 versus 0.381). It predicted the number of FY2026 givers within 0.1%. The gains are modest: recency does most of the work, and lapsed donors (who reactivate at a flat 3%) cannot be ranked by anything in the data.
+* **Major-donor crossing.** About 50 donors a year move up to \$1,000 or more. A transparent rule (donors already giving \$501–\$999, former major donors, and DAF donors) captures as many of them as any model, and the pool fits inside the 1,000 officer slots.
+* **Cultivation works where it is aimed.** In the randomized cultivation program, officer contact raised crossing from 2.7% to 7.5% (uplift 4.8 points, 95% CI 2.6–6.9) once a portfolio had adopted the program, even though it does not change whether donors give *something*.
+* **The biggest growth levers are beyond the model:** converting one-time donors to monthly giving (sustainers renew 92% of the time versus 52%), upgrading existing sustainers, targeting cultivation by uplift, making DAF giving easy, and stewarding new major donors through their second year.
+
+*The figures in this summary are from our render with seed 6813; every number in the sections below is computed directly by the code.*
+
+</div>
+
+# Business and Analytic Problem
+
+## Business problem
+
+PBS Utah raises a large share of its operating budget from individual members. Outreach is not free: every renewal mailing, phone call, email series, and major-gift officer hour has a cost, and officer portfolios are capped at 125 donors each (1,000 slots across eight portfolios). PBS Utah therefore needs to decide **which constituents to prioritize for fundraising outreach**, and wants to understand which kinds of engagement (Passport viewing, campaign response, cultivation) are useful for that decision. Ultimately the goal is **more donors and more dollars**, so we also look for levers beyond scoring.
+
+## Analytic problems
+
+The EDA and the sponsor's data dictionary lead to two prediction problems on the same donor-year panel:
+
+* **Unit of analysis:** a constituent at the end of a fiscal year *t* (a "donor-year snapshot"), for *t* = FY2021 through FY2025. Features use only information available by 30 June of year *t*.
+* **A. Renewal and reactivation (Sections 3–8).** Population: prior donors who are **not active sustainers** at the end of FY *t* (sustainers renew automatically). Target: `gave_next_fy`, whether the person gives anything in FY *t* + 1. Use: rank the solicitable file for renewal and appeal outreach, and rank by *expected* gift value.
+* **B. Major-donor crossing (Section 9).** Population: prior donors who gave **under \$1,000** in FY *t*. Target: whether they give **\$1,000 or more**, PBS Utah's Broadcaster tier, in FY *t* + 1. Use: fill the 1,000 officer slots.
+* **Causal question (Section 10).** Does officer contact *change* crossing? The cultivation program's randomized holdout answers this directly.
+
+Never-donors cannot be modeled because the extract does not contain the full universe of people who were solicited and never gave. Success means beating a benchmark on **out-of-time** data. Both problems are rankings under a capacity constraint, so we report ROC AUC and PR AUC, the share of positives captured at realistic list sizes, and calibration.
+
+## What we carried forward from the EDA, and what we changed
+
+The EDA concluded that giving history carries most of the signal, that recency is essentially a step function (gave this year versus did not), that Passport and campaign response largely track donor status, and that lapsed donors are hard to rank. It also recommended an out-of-time evaluation design, keeping spouses together, and excluding snapshot fields from the 2026 constituent file that would leak future information. Each of those decisions is implemented below. While rebuilding the pipeline we changed three things:
+
+1. **Fixed an error in the EDA's sustainer flag** (Section 2.3). This changes the modeling population.
+2. **Followed the sponsor's data dictionary** for cleaning (link and copy-row checks rather than ID prefixes) and for crediting (soft credits count once as the person's giving).
+3. **Added the major-donor crossing problem** and the cultivation experiment, which the dictionary identifies as the setting where contact effects were built into the data.
+
+# Data Preparation and Feature Engineering
+
+## Load the source tables
+
+```{r load-data}
+# PBS Utah fiscal years run July-June: July 2020 belongs to FY2021.
+fiscal_year <- function(d) {
+  d <- as.Date(substr(d, 1, 10))
+  as.integer(format(d, "%Y")) + (as.integer(format(d, "%m")) >= 7)
+}
+read_pbs <- function(file, ...) {
+  read_csv(file.path(data_dir, file), show_col_types = FALSE, progress = FALSE, ...)
+}
+chr <- cols(.default = col_character())
+
+# Only the columns we use are read; the payment and campaign files are large.
+unite_raw <- read_pbs("unite_payments.txt",
+  col_select = c(donor_id, credit_date, payment_amount, pledge_gift_type,
+                 payment_frequency, gift_type, opportunity_id, marketing_code),
+  col_types = cols(.default = col_character(), payment_amount = col_double()))
+legacy_raw <- read_pbs("team_approach_legacy_payments.txt",
+  col_select = c(constituent_id_1, gift_date, payment_amount, gift_kind, source_code),
+  col_types = chr)
+soft_raw <- read_pbs("soft_credits.csv",
+  col_types = cols(.default = col_character(), `Credit Amount` = col_double()))
+passport_raw <- read_pbs("passport_viewing.txt",
+  col_types = cols(constituent_id = "c", fiscal_year = "i", genre = "c",
+                   titles_viewed = "d", mean_percent_watched = "d"))
+campaign_raw <- read_pbs("campaign_members.txt",
+  col_select = c(constituent_id, responded, campaign_start_date), col_types = chr)
+constituents_raw <- read_pbs("constituents_w_memberships.csv",
+  col_select = c(`Constituent ID`, `Spouse Constituent ID`, `Address State`, Age,
+                 Gender, `Constituent Type`),
+  col_types = cols(.default = col_character(), Age = col_double()))
+cultivation_raw <- read_pbs("cultivation.csv", col_types = chr) |>
+  mutate(fiscal_year = as.integer(fiscal_year),
+         across(c(selected, contacted, holdout, program_adopted), ~ .x == "True"))
+codes_raw <- read_pbs("campaign_codes.csv", col_select = `Marketing Code`, col_types = chr)
+
+show_table(
+  tibble(table = c("unite_payments", "legacy_payments", "soft_credits", "passport_viewing",
+                   "campaign_members", "constituents", "cultivation"),
+         rows = c(nrow(unite_raw), nrow(legacy_raw), nrow(soft_raw), nrow(passport_raw),
+                  nrow(campaign_raw), nrow(constituents_raw), nrow(cultivation_raw))),
+  "Rows read from each source table", ints = "rows", names = c(table = "Source table"))
+```
+
+## Clean the gift records and build a giving ledger
+
+The sponsor's data dictionary (in the project repository's `docs/` folder) sets the rules for this step, and we follow them:
+
+* **Clean with reusable checks, not synthetic labels.** Records are removed only by checking amounts, links, and duplicates. ID prefixes such as `SYN-` are never used as a cleaning shortcut.
+* **Copy rows.** Some payments are copies of another payment with one link broken or the amount set to zero. Each Unite `opportunity_id` belongs to a single real payment, so when an `opportunity_id` repeats we keep the copy whose donor and marketing code both resolve.
+* **Soft credits count as the person's giving, once.** A gift paid by a donor-advised fund (DAF) or another organization and soft-credited to a person is that person's giving. The organization's own payment is excluded from person-level giving, so nothing is counted twice. Soft credits are never added to *revenue* totals.
+* **Legacy households.** Legacy gifts are credited to the primary constituent only, as in the EDA.
+
+```{r gift-ledger}
+person_ids  <- constituents_raw$`Constituent ID`
+org_ids     <- constituents_raw$`Constituent ID`[constituents_raw$`Constituent Type` %in% "Organization"]
+valid_codes <- codes_raw$`Marketing Code`
+clean_log   <- tibble()
+
+# Keep rows where `keep` is TRUE and record how many were removed.
+apply_check <- function(df, keep, table, check) {
+  keep[is.na(keep)] <- FALSE
+  clean_log <<- bind_rows(clean_log, tibble(table = table, check = check,
+                                            rows_removed = sum(!keep)))
+  df[keep, ]
+}
+
+# ---- Unite payments -----------------------------------------------------------
+u <- unite_raw
+u <- apply_check(u, u$payment_amount > 0, "unite", "amount must be positive")
+u <- apply_check(u, !duplicated(u), "unite", "exact duplicate row")
+u <- apply_check(u, u$donor_id %in% person_ids, "unite", "donor must link to a constituent")
+# Copy rows share an opportunity_id; keep the row whose marketing code links.
+u <- u |> mutate(code_ok = marketing_code %in% valid_codes) |> arrange(desc(code_ok))
+u <- apply_check(u, !duplicated(u$opportunity_id), "unite", "repeated opportunity_id (copy row)")
+u <- apply_check(u, !(u$donor_id %in% org_ids), "unite",
+                 "organization payment (credited to people via soft credits)")
+unite <- tibble(id = u$donor_id, date = as.Date(u$credit_date), amount = u$payment_amount,
+                recurring = u$pledge_gift_type %in% "Recurring", source = "unite", daf = FALSE)
+
+# ---- Legacy (Team Approach) gifts ---------------------------------------------
+l <- legacy_raw
+l <- apply_check(l, suppressWarnings(as.numeric(l$payment_amount)) > 0, "legacy",
+                 "amount must be positive")
+l <- apply_check(l, l$constituent_id_1 %in% person_ids, "legacy", "must link to a constituent")
+l <- apply_check(l, !duplicated(l), "legacy", "exact duplicate row")
+legacy <- tibble(id = l$constituent_id_1, date = as.Date(substr(l$gift_date, 1, 10)),
+                 amount = as.numeric(l$payment_amount),
+                 recurring = l$gift_kind %in% "Sustaining", source = "legacy", daf = FALSE) |>
+  filter(!is.na(date))
+
+# ---- Soft credits ---------------------------------------------------------------
+sc <- soft_raw
+sc <- apply_check(sc, !duplicated(sc), "soft_credits", "exact duplicate row")
+sc <- apply_check(sc, sc$`Credit Amount` > 0, "soft_credits", "amount must be positive")
+sc <- apply_check(sc, sc$`Soft Credit Constituent ID` %in% person_ids, "soft_credits",
+                  "recipient must link to a constituent")
+soft <- tibble(id = sc$`Soft Credit Constituent ID`, date = as.Date(sc$`Credit Date`),
+               amount = sc$`Credit Amount`, recurring = FALSE, source = "soft credit",
+               daf = sc$`Hard Credit Org Type` %in% "DAF Sponsor")
+
+# Person-level giving ledger (payments + soft credits, each gift once).
+gifts <- bind_rows(legacy, unite, soft) |> mutate(fy = fiscal_year(date))
+
+rm(u, l, sc, legacy_raw, soft_raw); invisible(gc())   # free memory: no longer needed
+
+show_table(clean_log, "Records removed by each cleaning check",
+           ints = "rows_removed", names = c(check = "Check"))
+```
+
+```{r ledger-coverage}
+coverage <- gifts |>
+  filter(fy >= 2017, fy <= 2026) |>
+  distinct(fy, source, id) |>
+  count(fy, source) |>
+  pivot_wider(names_from = source, values_from = n, values_fill = 0) |>
+  select(fy, legacy, `soft credit`, unite)
+
+show_table(coverage, "Distinct people with giving, by fiscal year and source",
+           ints = c("legacy", "soft credit", "unite"),
+           names = c(fy = "Fiscal year", legacy = "Legacy donors",
+                     `soft credit` = "Soft-credit recipients", unite = "Unite donors"))
+copy_rows <- sum(!(unite_raw$marketing_code %in% valid_codes) &
+                   unite_raw$donor_id %in% person_ids & unite_raw$payment_amount > 0)
+```
+
+The hand-off between systems is clean: legacy coverage ends in FY2020 and Unite (with soft credits) begins in FY2021, with roughly 28,000–38,000 distinct donors per year on either side. The copy-row check matters. About `r k(copy_rows, 100)` copied payments carry a valid donor but an unmatched marketing code. A prefix-based filter would not catch them, and they would have double-counted those donors' gifts.
+
+## Correcting the sustainer flag
+
+The EDA flagged sustainers by searching `payment_frequency` for the text "recurr". In the actual file that column only takes the values `Monthly` and `Annual`, so the EDA flag was **never true** and no sustainer was removed. Recurring status is stored in `pledge_gift_type`.
+
+```{r sustainer-check}
+show_table(
+  tibble(rule = c("EDA: payment_frequency contains 'recurr'",
+                  "Corrected: pledge_gift_type == 'Recurring'"),
+         payment_rows_flagged = c(sum(grepl("recurr", tolower(unite_raw$payment_frequency))),
+                                  sum(unite_raw$pledge_gift_type %in% "Recurring"))),
+  "Payment rows flagged as recurring by each rule", ints = "payment_rows_flagged")
+```
+
+The EDA also proposed defining an *active* sustainer as someone with a recurring payment in the **last 90 days** of the fiscal year. With the corrected field we can test whether that window matters. The table below groups Unite donor-years by when the donor's last recurring payment of the year occurred and shows how often each group gives in the following year.
+
+```{r sustainer-window}
+# For every donor-year in Unite, find the last recurring payment date.
+last_rec <- unite |>
+  filter(recurring) |>
+  mutate(fy = fiscal_year(date)) |>
+  group_by(id, fy) |>
+  summarise(date = max(date), .groups = "drop") |>
+  mutate(days_before_fy_end = as.numeric(as.Date(paste0(fy, "-06-30")) - date))
+
+# Donor-years with any gift, and whether they gave next year.
+gave_fy <- distinct(gifts, id, fy)
+gave_next_key <- paste(gave_fy$id, gave_fy$fy - 1)
+dy <- gave_fy |>
+  filter(fy >= 2021, fy <= 2025) |>
+  left_join(select(last_rec, id, fy, days_before_fy_end), by = c("id", "fy")) |>
+  mutate(gave_next_fy = paste(id, fy) %in% gave_next_key,
+         group = case_when(is.na(days_before_fy_end) ~ "No recurring payment in FY",
+                           days_before_fy_end <= 90 ~ "Last recurring payment in final 90 days",
+                           TRUE ~ "Recurring payment, but stopped before final 90 days"))
+
+rm(unite_raw); invisible(gc())                         # free memory: no longer needed
+
+show_table(
+  dy |> group_by(group) |>
+    summarise(donor_years = n(), gave_next_fy = mean(gave_next_fy)) |>
+    arrange(gave_next_fy),
+  "Next-year giving by timing of the last recurring payment (Unite, FY2021–FY2025)",
+  ints = "donor_years", pct = "gave_next_fy",
+  names = c(group = "Recurring status in FY t", donor_years = "Donor-years",
+            gave_next_fy = "Gave next FY"))
+```
+
+Donors whose recurring payments stopped before the final 90 days still give the next year about as often as donors who paid in the final 90 days (over 90%), and far more often than other current donors. They behave like sustainers, so the 90-day window would leave a group of near-certain renewers in the solicitation model and flatter its accuracy. **We define an active sustainer as anyone with at least one recurring payment during FY *t*** and remove them from the modeling population.
+
+## Build the donor-year panel
+
+For each snapshot year *t*, every person with a gift in or before FY *t* gets one row. All features use only gifts dated on or before 30 June of year *t*; the target uses only FY *t* + 1. The EDA computed history row by row, which is slow at this size, so here we reshape the ledger into person × fiscal-year matrices and slice columns for each snapshot.
+
+```{r panel}
+# Annual totals per person and fiscal year (giving = payments + soft credits).
+annual <- gifts |>
+  filter(fy <= 2026) |>
+  group_by(id, fy) |>
+  summarise(amt = sum(amount), n_pay = n(), n_rec = sum(recurring),
+            max_gift = max(amount), n_soft = sum(source == "soft credit"),
+            n_daf = sum(daf), .groups = "drop")
+
+years   <- seq(min(annual$fy), 2026)
+all_ids <- sort(unique(annual$id))
+cell    <- cbind(match(annual$id, all_ids), match(annual$fy, years))
+
+# Person x fiscal-year matrix of one annual measure (0 when no gift).
+wide <- function(col) {
+  m <- matrix(0, length(all_ids), length(years), dimnames = list(all_ids, years))
+  m[cell] <- annual[[col]]
+  m
+}
+AMT <- wide("amt"); NPAY <- wide("n_pay"); NREC <- wide("n_rec")
+MAXG <- wide("max_gift"); SOFT <- wide("n_soft"); DAF <- wide("n_daf")
+GAVE <- NPAY > 0
+row_max <- function(m) do.call(pmax, as.data.frame(m))
+
+panel <- map_dfr(SNAPSHOTS, function(t) {
+  cols <- which(years <= t); nc <- length(cols)
+  keep <- rowSums(GAVE[, cols]) > 0                 # entered the file by FY t
+  g <- GAVE[keep, cols]; A <- AMT[keep, cols]; N <- NPAY[keep, cols]; R <- NREC[keep, cols]
+  w <- matrix(seq_len(nc), nrow(g), nc, byrow = TRUE)
+  last_pos  <- max.col(g * w, ties.method = "first")             # most recent gift year
+  first_pos <- max.col(g * (nc + 1 - w), ties.method = "first")  # first gift year
+  yrs <- years[cols]
+  last_date_t <- gifts |> filter(fy <= t) |> group_by(id) |> summarise(d = max(date))
+  # Computed outside tibble(): inside it, the new `t` column would shadow the loop variable.
+  next_fy <- as.character(t + 1); fy_end <- as.Date(paste0(t, "-06-30"))
+  since_gift <- t - yrs[last_pos]; since_first <- t - yrs[first_pos]
+
+  tibble(
+    id = all_ids[keep], t = t,
+    # --- recency, loyalty and tenure
+    gave_this_fy = g[, nc], gave_last_fy = g[, nc - 1],
+    yrs_since_gift = since_gift, tenure = since_first,
+    fy_gave_3 = rowSums(g[, (nc - 2):nc]), fy_gave_5 = rowSums(g[, (nc - 4):nc]),
+    life_fy_gave = rowSums(g),
+    # --- monetary value
+    amt_this_fy = A[, nc], amt_last_fy = A[, nc - 1], amt_5 = rowSums(A[, (nc - 4):nc]),
+    life_amt = rowSums(A), max_gift = row_max(MAXG[keep, cols]),
+    max_fy_amt = row_max(A), prior_major = row_max(A[, -nc]) >= 1000,
+    n_pay_this_fy = N[, nc], n_pay_5 = rowSums(N[, (nc - 4):nc]), life_n_pay = rowSums(N),
+    # --- sustainer history, soft credits and DAF gifts
+    rec_pay_this_fy = R[, nc], rec_pay_prev_3 = rowSums(R[, (nc - 3):(nc - 1)]),
+    ever_recurring = rowSums(R) > 0,
+    soft_n_5 = rowSums(SOFT[keep, cols[(nc - 4):nc]]),
+    daf_n_5 = rowSums(DAF[keep, cols[(nc - 4):nc]]), ever_daf = rowSums(DAF[keep, cols]) > 0,
+    # --- days from the most recent gift to the end of FY t
+    days_since_gift = as.numeric(fy_end - last_date_t$d[match(all_ids[keep], last_date_t$id)]),
+    # --- target and next-year dollars (never used as features)
+    gave_next_fy = as.integer(GAVE[keep, next_fy]),
+    amt_next_fy = AMT[keep, next_fy]
+  )
+}) |>
+  mutate(new_donor = tenure == 0, active_sustainer = rec_pay_this_fy > 0)
+
+cat(sprintf("%s donor-year rows for %s people\n", cm(nrow(panel)), cm(n_distinct(panel$id))))
+```
+
+## Engagement, demographic and household features
+
+These sources are attached by person and fiscal year so that a snapshot at year *t* only sees engagement through year *t*. Constituent attributes come from a 2026 snapshot, so we only use fields whose historical value can be reconstructed or is stable: age (shifted back to year *t*), gender, state, and whether a spouse is on file. Fields that record current giving status (sustainer flag, giving group, donor class, lifetime fundraising, previous-FY cash, constituent type "Donors") are excluded because they encode the outcome.
+
+```{r engagement}
+# Passport viewing by person-year, and the prior year's viewing.
+pp <- passport_raw |>
+  group_by(id = constituent_id, t = fiscal_year) |>
+  summarise(pp_titles = sum(titles_viewed), pp_genres = n_distinct(genre),
+            pp_pct_watched = mean(mean_percent_watched), .groups = "drop")
+pp_prev <- pp |> transmute(id, t = t + 1L, pp_titles_prev = pp_titles)
+
+# Campaign lists and responses by person-year (campaign start date sets the FY).
+camp <- campaign_raw |>
+  mutate(t = fiscal_year(campaign_start_date), resp = tolower(responded) == "true") |>
+  filter(!is.na(t)) |>
+  group_by(id = constituent_id, t) |>
+  summarise(camp_lists = n(), camp_resp = sum(resp, na.rm = TRUE), .groups = "drop")
+
+rm(campaign_raw); invisible(gc())                      # free memory: no longer needed
+
+# Ever selected into an officer cultivation portfolio by FY t.
+first_cult <- cultivation_raw |> filter(selected) |>
+  group_by(id = synthetic_id) |> summarise(first_cult = min(fiscal_year))
+
+cons <- constituents_raw |>
+  transmute(id = `Constituent ID`, spouse_id = `Spouse Constituent ID`,
+            state = `Address State`, age_2026 = Age, gender = Gender)
+spouse_gave <- panel |> transmute(spouse_id = id, t, spouse_gave_this_fy = gave_this_fy)
+
+df <- panel |>
+  left_join(pp, by = c("id", "t")) |>
+  left_join(pp_prev, by = c("id", "t")) |>
+  left_join(camp, by = c("id", "t")) |>
+  left_join(cons, by = "id") |>
+  left_join(first_cult, by = "id") |>
+  left_join(spouse_gave, by = c("spouse_id", "t")) |>
+  mutate(across(c(pp_titles, pp_genres, pp_pct_watched, pp_titles_prev, camp_lists, camp_resp),
+                ~ coalesce(.x, 0)),
+         cultivated = !is.na(first_cult) & first_cult <= t,
+         age_at_t = age_2026 - (2026 - t),
+         female = gender %in% "Female", gender_unknown = gender %in% "Unknown",
+         in_utah = state %in% "UT", has_spouse = !is.na(spouse_id),
+         spouse_gave_this_fy = coalesce(spouse_gave_this_fy, FALSE),
+         # Household ID keeps spouses together whenever we split by group.
+         household = ifelse(has_spouse & spouse_id < id, spouse_id, id))
+
+# A slim copy of the panel is all later sections need; drop the full one to save memory.
+panel_slim <- select(panel, id, t, gave_this_fy, amt_this_fy, gave_next_fy, amt_next_fy)
+rm(panel); invisible(gc())
+```
+
+## Transformations and the final feature list
+
+Dollar amounts are strongly right-skewed, so they enter as `log1p` values. Recency enters both as a "gave this FY" indicator and as capped years since the last gift. For the linear model we also add interactions with `gave_this_fy`, because the EDA showed that the drivers of renewal (current donors) and reactivation (lapsed donors) are different.
+
+```{r features}
+df <- df |>
+  mutate(across(c(amt_this_fy, amt_last_fy, amt_5, life_amt, max_gift, max_fy_amt,
+                  pp_titles, pp_titles_prev), log1p, .names = "log_{.col}"),
+         log_avg_gift = log1p(life_amt / life_n_pay),
+         amt_change = log_amt_this_fy - log_amt_last_fy,
+         yrs_since_cap = pmin(yrs_since_gift, 10),
+         days_since_cap = pmin(days_since_gift, 3650),
+         camp_resp_rate = ifelse(camp_lists > 0, camp_resp / camp_lists, 0),
+         age_at_t = coalesce(age_at_t, median(age_at_t, na.rm = TRUE)))
+
+HIST <- c("gave_this_fy", "gave_last_fy", "yrs_since_cap", "days_since_cap", "tenure",
+          "new_donor", "fy_gave_3", "fy_gave_5", "life_fy_gave", "log_amt_this_fy",
+          "log_amt_last_fy", "log_amt_5", "log_life_amt", "log_max_gift", "log_avg_gift",
+          "amt_change", "n_pay_this_fy", "n_pay_5", "rec_pay_prev_3", "ever_recurring",
+          "soft_n_5", "daf_n_5", "ever_daf", "log_max_fy_amt", "prior_major")
+ENG  <- c("log_pp_titles", "log_pp_titles_prev", "pp_genres", "pp_pct_watched",
+          "camp_lists", "camp_resp", "camp_resp_rate", "cultivated")
+DEMO <- c("age_at_t", "female", "gender_unknown", "in_utah", "has_spouse",
+          "spouse_gave_this_fy")
+ALL  <- c(HIST, ENG, DEMO)
+
+# The seven history features used in the EDA's sanity-check model.
+EDA7 <- c("yrs_since_cap", "fy_gave_5", "log_amt_this_fy", "log_amt_5",
+          "log_life_amt", "n_pay_5", "tenure")
+
+# Interactions with current-donor status, used only by the logistic models.
+INTERACT <- c("log_amt_this_fy", "log_life_amt", "tenure", "fy_gave_5", "new_donor",
+              "n_pay_this_fy", "camp_lists")
+for (c in INTERACT) df[[paste0("cur_x_", c)]] <- as.numeric(df$gave_this_fy) * as.numeric(df[[c]])
+ALL_LR <- c(ALL, paste0("cur_x_", INTERACT))
+
+df <- df |>
+  mutate(across(all_of(ALL_LR), as.numeric),
+         current = gave_this_fy == 1)            # logical segment flag
+cat(sprintf("%d history, %d engagement, %d demographic features; %d interaction terms for the linear model\n",
+            length(HIST), length(ENG), length(DEMO), length(INTERACT)))
+```
+
+| Group | Features | Timing / leakage check |
+|---|---|---|
+| History | recency (gave this/last FY, years and days since last gift), loyalty (years with a gift in last 3/5/all years), tenure, new-donor flag, log amounts (this FY, last FY, 5-year, lifetime, max, average gift, best year), amount change, payment counts, prior recurring payments, soft credits and DAF gifts, former major donor | Uses only gifts dated by 30 June of FY *t* |
+| Engagement | Passport titles (this and prior FY), genres, % watched; campaign lists, responses, response rate; ever selected for cultivation | Recorded by fiscal year; FY *t* + 1 campaign lists are excluded because they are the outreach decision itself |
+| Demographic / household | age at *t*, gender, Utah address, spouse on file, spouse gave this FY | Age is shifted back from the 2026 snapshot; the other fields are treated as stable. Snapshot giving fields are excluded |
+
+## Modeling population
+
+```{r population}
+model_df <- df |> filter(!active_sustainer)
+rm(MAXG, SOFT, DAF, NPAY, GAVE); invisible(gc())        # keep AMT and NREC for Section 11
+
+pop <- df |>
+  group_by(t) |>
+  summarise(prior_donors = n(), active_sustainers = sum(active_sustainer),
+            sustainer_next_fy_rate = mean(gave_next_fy[active_sustainer])) |>
+  left_join(model_df |> group_by(t) |>
+              summarise(modeling_rows = n(), current_donors = sum(current),
+                        next_fy_base_rate = mean(gave_next_fy)), by = "t")
+
+show_table(pop, "Renewal-model population by snapshot year",
+           ints = c("prior_donors", "active_sustainers", "modeling_rows", "current_donors"),
+           pct = c("sustainer_next_fy_rate", "next_fy_base_rate"),
+           names = c(t = "Snapshot FY", sustainer_next_fy_rate = "Sustainers giving next FY",
+                     next_fy_base_rate = "Base rate (gave next FY)"))
+```
+
+Correcting the sustainer flag removes `r cm(min(pop$active_sustainers))`–`r cm(max(pop$active_sustainers))` active sustainers per year (who give again about `r pc(mean(pop$sustainer_next_fy_rate), 0)` of the time) and leaves `r cm(min(pop$modeling_rows))`–`r cm(max(pop$modeling_rows))` solicitable prior donors per snapshot, about `r k(nrow(model_df))` donor-year rows in total. Only `r cm(min(pop$current_donors))`–`r cm(max(pop$current_donors))` of them per year are *current* donors, because most people who gave in a given year did so as sustainers. The base rate is low, falling from `r pc(pop$next_fy_base_rate[1])` for the FY2021 snapshot to `r pc(pop$next_fy_base_rate[5])` for FY2025, a reminder that out-of-time evaluation is necessary: a model fit on earlier years will face a slightly different world.
+
+```{r segment-rates}
+seg_tab <- model_df |>
+  mutate(segment = ifelse(current, "Current donor (gave in FY t)", "Lapsed donor (no gift in FY t)")) |>
+  group_by(segment) |>
+  summarise(rows = n(), next_fy_rate = mean(gave_next_fy), dollars = sum(amt_next_fy)) |>
+  mutate(share_of_next_fy_dollars = dollars / sum(dollars)) |>
+  select(-dollars)
+
+show_table(seg_tab, "Current versus lapsed donors (FY2021–FY2025 snapshots)",
+           ints = "rows", pct = c("next_fy_rate", "share_of_next_fy_dollars"),
+           names = c(rows = "Donor-years", next_fy_rate = "Gave next FY",
+                     share_of_next_fy_dollars = "Share of next-FY dollars"))
+```
+
+Current non-sustaining donors give again about half the time (`r pc(seg_tab$next_fy_rate[1])`); lapsed donors come back `r pc(seg_tab$next_fy_rate[2])` of the time. Lapsed donors are so numerous that they still produce about `r pc(seg_tab$share_of_next_fy_dollars[2], 0)` of next-year dollars from this population. Any model will separate these two segments easily. The real test is whether it can rank donors **within** each segment.
+
+```{r lapsed-flat, fig.height = 3.4}
+# Reactivation rate by years since last gift (lapsed donors only).
+lapsed_rates <- model_df |>
+  filter(!current) |>
+  mutate(years = pmin(yrs_since_gift, 15)) |>
+  group_by(years) |>
+  summarise(rate = mean(gave_next_fy)) |>
+  mutate(label = ifelse(years == 15, "15+", as.character(years)))
+
+ggplot(lapsed_rates, aes(factor(years), rate)) +
+  geom_col(fill = PALETTE[1], width = 0.65) +
+  scale_x_discrete(labels = lapsed_rates$label) +
+  scale_y_continuous(labels = percent_format(accuracy = 0.1), expand = expansion(mult = c(0, .05))) +
+  labs(title = "Lapsed donors reactivate at a flat ~3%, however long they have been lapsed",
+       x = "Fiscal years since last gift", y = "Gave next FY")
+```
+
+This chart is an important modeling clue. The reactivation rate is flat at about 3%, whether the last gift was one year or fifteen years ago. In real fundraising files reactivation usually decays with time since the last gift; here it does not. That suggests reactivation in this extract carries very little signal that history can explain, and we should not expect any algorithm to rank lapsed donors well.
+
+# Evaluation Design
+
+## Out-of-time cross-validation
+
+The model will be trained on past snapshots and used to score the *next* year, so it should be validated the same way. We use **rolling-origin (expanding-window) cross-validation** on the development snapshots FY2021–FY2024 and keep the FY2025 snapshot, whose outcomes are FY2026 gifts, as an untouched final test set.
+
+| Fold | Train on snapshots | Validate on snapshot | Validation outcome year |
+|---|---|---|---|
+| 1 | FY2021 | FY2022 | FY2023 |
+| 2 | FY2021–FY2022 | FY2023 | FY2024 |
+| 3 | FY2021–FY2023 | FY2024 | FY2025 |
+| Final test | FY2021–FY2024 | FY2025 | FY2026 |
+
+Each validation year is strictly later than every training year, so no information from the future leaks backward. The same person appears in several snapshots; that is realistic, because PBS Utah will score known donors whose earlier years it has already observed.
+
+```{r cv-helpers}
+FOLDS <- list(list(train = 2021, val = 2022),
+              list(train = 2021:2022, val = 2023),
+              list(train = 2021:2023, val = 2024))
+DEV_YEARS <- 2021:2024; TEST_YEAR <- 2025
+dev  <- model_df |> filter(t %in% DEV_YEARS)
+test <- model_df |> filter(t == TEST_YEAR)
+
+# ---- Metrics ------------------------------------------------------------------
+auc <- function(y, s) {                       # Mann-Whitney form of ROC AUC
+  r <- rank(s); n1 <- as.numeric(sum(y == 1)); n0 <- length(y) - n1   # numeric: avoids integer overflow
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+avg_precision <- function(y, s) {             # area under the precision-recall curve
+  o <- order(s, decreasing = TRUE); y <- y[o]; s <- s[o]
+  last <- c(s[-1] != s[-length(s)], TRUE)     # treat tied scores as one threshold
+  tp <- cumsum(y)[last]; n <- seq_along(y)[last]
+  sum(diff(c(0, tp / sum(y))) * tp / n)
+}
+top_capture <- function(y, s, frac = 0.10) {  # share of givers found in the top `frac`
+  top <- order(s, decreasing = TRUE)[seq_len(ceiling(frac * length(y)))]
+  sum(y[top]) / sum(y)
+}
+metrics <- function(y, s, prob = TRUE) {
+  cap <- top_capture(y, s)
+  tibble(roc_auc = auc(y, s), pr_auc = avg_precision(y, s), top10_capture = cap,
+         top10_lift = cap / 0.10, brier = if (prob) mean((s - y)^2) else NA_real_)
+}
+segment_auc <- function(d, s) {
+  tibble(auc_current = auc(d$gave_next_fy[d$current], s[d$current]),
+         auc_lapsed  = auc(d$gave_next_fy[!d$current], s[!d$current]))
+}
+
+# ---- A model "spec" is a pair of functions: fit(X, y) and predict(model, X) ----
+X_of <- function(d, feats) as.matrix(d[, feats])
+
+rolling_cv <- function(spec, feats, data = dev, y = "gave_next_fy", folds = FOLDS) {
+  res <- map(folds, function(f) {
+    tr <- data[data$t %in% f$train, ]; va_idx <- which(data$t == f$val)
+    model <- spec$fit(X_of(tr, feats), tr[[y]])
+    p <- spec$predict(model, X_of(data[va_idx, ], feats))
+    list(fold = bind_cols(tibble(val_year = f$val), metrics(data[[y]][va_idx], p)),
+         oof = tibble(row = va_idx, score = p))
+  })
+  list(folds = map_dfr(res, "fold"), oof = map_dfr(res, "oof"))
+}
+summarize_folds <- function(folds) {
+  m <- folds |> select(-val_year)
+  list(mean = map_dbl(m, mean), sd = map_dbl(m, sd))
+}
+```
+
+## Why not ordinary k-fold?
+
+To see how much the validation design matters, we estimate the same simple model (logistic regression on the EDA's seven history features) three ways on the development years: random 5-fold CV on rows, 5-fold CV grouped by household (spouses always together), and the rolling-origin design above.
+
+```{r cv-comparison}
+# Plain logistic regression on standardized inputs.
+spec_logit <- list(
+  fit = function(X, y) {
+    mu <- colMeans(X); s <- apply(X, 2, sd); s[s == 0] <- 1
+    m <- glm.fit(cbind(1, scale(X, mu, s)), y, family = binomial())
+    b <- m$coefficients; b[is.na(b)] <- 0
+    list(b = b, mu = mu, s = s)
+  },
+  predict = function(m, X) plogis(drop(cbind(1, scale(X, m$mu, m$s)) %*% m$b))
+)
+
+kfold_auc <- function(fold_id) {
+  aucs <- map_dbl(sort(unique(fold_id)), function(k) {
+    tr <- dev[fold_id != k, ]; va <- dev[fold_id == k, ]
+    m <- spec_logit$fit(X_of(tr, EDA7), tr$gave_next_fy)
+    auc(va$gave_next_fy, spec_logit$predict(m, X_of(va, EDA7)))
+  })
+  c(mean(aucs), sd(aucs))
+}
+set.seed(SEED)
+random_folds <- sample(rep(1:5, length.out = nrow(dev)))
+households <- unique(dev$household)
+household_fold <- setNames(sample(rep(1:5, length.out = length(households))), households)
+rand <- kfold_auc(random_folds)
+grp  <- kfold_auc(household_fold[dev$household])
+roll <- rolling_cv(spec_logit, EDA7)$folds
+
+cv_designs <- tibble(design = c("Random 5-fold (rows)", "5-fold grouped by household",
+                                "Rolling origin (out of time)"),
+                     mean_roc_auc = c(rand[1], grp[1], mean(roll$roc_auc)),
+                     sd_across_folds = c(rand[2], grp[2], sd(roll$roc_auc)))
+show_table(cv_designs, "One model, three validation designs (EDA features, FY2021–FY2024)",
+           dec = c("mean_roc_auc", "sd_across_folds"), names = c(design = "Validation design"))
+```
+
+All three designs give nearly the same answer here (`r d3(min(cv_designs$mean_roc_auc))`–`r d3(max(cv_designs$mean_roc_auc))`). Random row-level CV is only slightly optimistic, and grouping spouses makes no measurable difference. That is because the dominant signal, whether the donor gave this year, is stable over time, and only about 9% of constituents have a spouse on file. We still use the rolling-origin design for every decision that follows. It is the only design that mirrors deployment (train on the past, score the next year), it is the only one that reveals year-to-year variation, and it protects against the falling base rate seen in Section 2.7. A pooled k-fold estimate would quietly average that drift away.
+
+# Benchmarks
+
+A model is only useful if it beats what PBS Utah could do without one. We use two benchmarks:
+
+1. **No-information benchmark.** Predict the training base rate for everyone. This sets the floor (ROC AUC = 0.5) and the reference Brier score.
+2. **RFM rule (business-as-usual).** A recency–frequency–monetary score that a fundraiser could build by sorting a spreadsheet, with no model fitting: recency score R (5 = gave this FY, down to 1 = four or more years lapsed), frequency F (fiscal years with a gift in the last five), and monetary score M (within-year quintile of five-year giving). Donors are ranked by `100·R + 10·F + M`.
+
+**Minimum threshold for success:** a candidate must beat the RFM rule on out-of-time ROC AUC *and* top-decile capture, consistently across folds. The RFM score is a ranking rather than a probability, so it has no Brier score.
+
+```{r benchmarks}
+# Recency-frequency-monetary rule; no fitting, so no leakage is possible.
+rfm_score <- function(d) {
+  d |> group_by(t) |>
+    mutate(M = ntile(amt_5, 5)) |>
+    ungroup() |>
+    with(100 * (5 - pmin(yrs_since_gift, 4)) + 10 * fy_gave_5 + M)
+}
+dev$rfm  <- rfm_score(dev)
+test$rfm <- rfm_score(test)
+
+bench <- map_dfr(FOLDS, function(f) {
+  tr <- dev[dev$t %in% f$train, ]; va <- dev[dev$t == f$val, ]
+  bind_rows(
+    bind_cols(tibble(model = "No-information (base rate)", val_year = f$val),
+              metrics(va$gave_next_fy, rep(mean(tr$gave_next_fy), nrow(va)))),
+    bind_cols(tibble(model = "RFM rule", val_year = f$val),
+              metrics(va$gave_next_fy, va$rfm, prob = FALSE)))
+})
+bench_mean <- bench |> group_by(model) |> summarise(across(roc_auc:brier, mean))
+
+show_table(bench_mean, "Benchmarks: mean of the three out-of-time folds",
+           dec = c("roc_auc", "pr_auc", "top10_lift", "brier"), pct = "top10_capture",
+           names = c(model = "Benchmark", top10_capture = "Top-10% capture",
+                     top10_lift = "Top-10% lift"))
+rfm_cv <- filter(bench_mean, model == "RFM rule")
+base_cv <- filter(bench_mean, model != "RFM rule")
+```
+
+The RFM rule is a **strong** benchmark: an out-of-time ROC AUC of `r d3(rfm_cv$roc_auc)`, and its top 10% of donors contain `r pc(rfm_cv$top10_capture, 0)` of next-year givers (a lift of `r fmt_dec(rfm_cv$top10_lift, 1)`). Almost all of that comes from recency. The top decile is roughly the size of the current-donor group, so any score that puts current donors first will do about this well. The no-information benchmark gives the reference Brier score of `r d3(base_cv$brier)`. Beating RFM is therefore a demanding test: a model must rank donors *within* the current and lapsed segments better than recency, frequency, and amount already do.
+
+# Candidate Models
+
+We compare five algorithm families, chosen to span the bias–variance spectrum and to answer different questions:
+
+* **Logistic regression on the EDA features** — the simplest learned model and a direct continuation of the EDA sanity check.
+* **Penalized logistic regression** (`glmnet`) with all features and current-donor interactions — still interpretable, tuned over ridge versus lasso penalty and penalty strength λ.
+* **Decision tree** (`rpart`) — captures the step-shaped recency effect and interactions automatically, tuned on depth and leaf size.
+* **Random forest** (`ranger`) — averages many decorrelated trees to reduce the variance of a single tree.
+* **Gradient boosting** (`xgboost`) — builds trees sequentially to correct earlier errors; typically the strongest learner on tabular data of this size.
+
+Every candidate is tuned and scored with the same rolling-origin folds, and the hyperparameter value with the best mean validation ROC AUC is selected. The FY2025 test snapshot is not touched during tuning.
+
+```{r tuning-helper}
+# Grid search over a data frame of hyperparameters using rolling-origin CV.
+tune <- function(make_spec, grid, feats) {
+  runs <- map(seq_len(nrow(grid)), function(i) {
+    params <- as.list(grid[i, , drop = FALSE])
+    cv <- rolling_cv(do.call(make_spec, params), feats)
+    s <- summarize_folds(cv$folds)
+    list(row = bind_cols(as_tibble(grid[i, , drop = FALSE]),
+                         tibble(cv_auc = s$mean[["roc_auc"]], cv_auc_sd = s$sd[["roc_auc"]],
+                                cv_top10 = s$mean[["top10_capture"]], cv_brier = s$mean[["brier"]])),
+         params = params, cv = cv)
+  })
+  table <- map_dfr(runs, "row")
+  best <- runs[[which.max(table$cv_auc)]]
+  list(table = arrange(table, desc(cv_auc)), params = best$params, cv = best$cv,
+       make_spec = make_spec, feats = feats)
+}
+tuning_table <- function(res, caption, names = NULL) {
+  show_table(res$table, caption, dec = c("cv_auc", "cv_auc_sd", "cv_brier"), pct = "cv_top10",
+             names = c(cv_auc = "CV ROC AUC", cv_auc_sd = "SD", cv_top10 = "CV top-10% capture",
+                       cv_brier = "CV Brier", names))
+}
+results <- list()   # best configuration of each model family
+```
+
+## Logistic regression (EDA features)
+
+```{r m-logit-eda}
+results[["Logistic (EDA 7 features)"]] <- tune(function(dummy) spec_logit,
+                                               data.frame(dummy = "none"), EDA7)
+tuning_table(results[["Logistic (EDA 7 features)"]], "Logistic regression, EDA features",
+             names = c(dummy = "Tuning"))
+```
+
+## Penalized logistic regression (all features + interactions)
+
+```{r m-logit-all}
+# glmnet standardizes inputs internally. alpha = 0 is ridge (L2), alpha = 1 is lasso (L1).
+# One regularization path is fit per (alpha, training set) and cached, so every lambda
+# in the grid is read off the same path instead of refitting.
+glmnet_cache <- new.env()
+make_glmnet <- function(alpha, lambda) {
+  list(fit = function(X, y) {
+         key <- paste(alpha, nrow(X), ncol(X), sum(y), sum(X[, 1]))
+         if (is.null(glmnet_cache[[key]]))
+           glmnet_cache[[key]] <- glmnet(X, y, family = "binomial", alpha = alpha,
+                                         nlambda = 40, lambda.min.ratio = 1e-5)
+         glmnet_cache[[key]]
+       },
+       predict = function(m, X) as.numeric(predict(m, X, s = lambda, type = "response")))
+}
+results[["Penalized logistic"]] <- tune(
+  make_glmnet, expand.grid(alpha = c(0, 1), lambda = c(1e-2, 1e-3, 1e-4)), ALL_LR)
+tuning_table(results[["Penalized logistic"]], "Penalized logistic regression: tuning grid",
+             names = c(alpha = "Alpha (0 = ridge, 1 = lasso)", lambda = "Lambda"))
+lr_tab <- results[["Penalized logistic"]]$table
+lr_best <- results[["Penalized logistic"]]$params
+```
+
+Light regularization works best: the lasso at λ = `r format(lr_best$lambda, scientific = FALSE)` scores `r d3(max(lr_tab$cv_auc))`, and ridge and lasso perform almost identically at small λ. The heaviest penalty (λ = 0.01) shrinks useful coefficients and costs about 0.005 of AUC. With 100,000–300,000 training rows and 46 inputs, the coefficients are well estimated without much shrinkage. The main gain comes from the richer feature set and the current-donor interactions: mean AUC rises from `r d3(mean(results[["Logistic (EDA 7 features)"]]$cv$folds$roc_auc))` for the EDA's seven features to `r d3(max(lr_tab$cv_auc))`.
+
+## Decision tree
+
+```{r m-tree}
+make_tree <- function(maxdepth, minbucket) {
+  list(fit = function(X, y) rpart(y ~ ., data = data.frame(X, y = factor(y)), method = "class",
+                                  control = rpart.control(maxdepth = maxdepth, minbucket = minbucket,
+                                                          cp = 1e-4, xval = 0)),
+       predict = function(m, X) predict(m, data.frame(X), type = "prob")[, 2])
+}
+results[["Decision tree"]] <- tune(
+  make_tree, expand.grid(maxdepth = c(3, 5, 8, 12), minbucket = c(100, 500)), ALL)
+tuning_table(results[["Decision tree"]], "Decision tree: tuning grid",
+             names = c(maxdepth = "Max. depth", minbucket = "Min. leaf size"))
+tree_tab <- results[["Decision tree"]]$table
+```
+
+Every tree scores `r r3(tree_tab$cv_auc)` (to three decimals), whatever its depth or leaf size. A handful of splits on recency and giving amount captures everything a single tree can learn here, so extra depth adds nothing.
+
+## Random forest
+
+```{r m-forest}
+make_forest <- function(min_node, mtry_share) {
+  list(fit = function(X, y) ranger(x = X, y = factor(y), num.trees = 100, sample.fraction = 0.3,
+                                   min.node.size = min_node,
+                                   mtry = max(1, floor(mtry_share * ncol(X))),
+                                   probability = TRUE, num.threads = N_THREADS, seed = SEED,
+                                   verbose = FALSE),
+       predict = function(m, X) predict(m, X, num.threads = N_THREADS)$predictions[, "1"])
+}
+# mtry_share 0.15 is roughly sqrt(p) / p for our 39 features.
+results[["Random forest"]] <- tune(
+  make_forest, expand.grid(min_node = c(25, 100), mtry_share = c(0.15, 0.5)), ALL)
+tuning_table(results[["Random forest"]], "Random forest: tuning grid (100 trees, 30% subsamples)",
+             names = c(min_node = "Min. node size", mtry_share = "Share of features per split"))
+rf_tab <- results[["Random forest"]]$table
+```
+
+The forest's settings barely matter (every configuration scores `r r3(rf_tab$cv_auc)`). The gain over a single tree is small, which suggests the remaining signal is weak rather than hidden in complex interactions.
+
+## Gradient boosting
+
+```{r m-xgb}
+make_xgb <- function(eta, max_depth, min_child_weight, nrounds = 300) {
+  list(fit = function(X, y) xgb.train(
+         params = list(objective = "binary:logistic", eta = eta, max_depth = max_depth,
+                       min_child_weight = min_child_weight, lambda = 1, tree_method = "hist",
+                       nthread = N_THREADS),
+         data = xgb.DMatrix(X, label = y), nrounds = nrounds, verbose = 0),
+       predict = function(m, X) predict(m, xgb.DMatrix(X)))
+}
+results[["Gradient boosting"]] <- tune(
+  make_xgb, expand.grid(eta = c(0.03, 0.1), max_depth = c(4, 6), min_child_weight = c(5, 50)), ALL)
+tuning_table(results[["Gradient boosting"]], "Gradient boosting: tuning grid (300 rounds)",
+             names = c(eta = "Learning rate", max_depth = "Max. depth",
+                       min_child_weight = "Min. child weight"))
+xgb_tab <- results[["Gradient boosting"]]$table
+```
+
+Gradient boosting prefers the lower learning rate, but every configuration lands within `r r3(xgb_tab$cv_auc)`. As with the forest, extra flexibility buys almost nothing on this data.
+
+## Model comparison
+
+```{r comparison}
+val_rows <- which(dev$t %in% map_int(FOLDS, "val"))
+comparison <- bind_rows(
+  bench |> filter(model == "No-information (base rate)") |> select(-val_year, -model) |>
+    summarise(across(everything(), list(m = mean, s = sd))) |> transmute(
+      model = "No-information (base rate)", cv_auc = roc_auc_m, cv_auc_sd = roc_auc_s,
+      auc_current = 0.5, auc_lapsed = 0.5, cv_pr_auc = pr_auc_m, cv_top10 = top10_capture_m,
+      cv_brier = brier_m),
+  bind_cols(
+    tibble(model = "RFM rule"),
+    bench |> filter(model == "RFM rule") |>
+      summarise(cv_auc = mean(roc_auc), cv_auc_sd = sd(roc_auc)),
+    segment_auc(dev[val_rows, ], dev$rfm[val_rows]),
+    bench |> filter(model == "RFM rule") |>
+      summarise(cv_pr_auc = mean(pr_auc), cv_top10 = mean(top10_capture), cv_brier = NA_real_)),
+  imap_dfr(results, function(r, name) {
+    s <- summarize_folds(r$cv$folds)
+    bind_cols(tibble(model = name, cv_auc = s$mean[["roc_auc"]], cv_auc_sd = s$sd[["roc_auc"]]),
+              segment_auc(dev[r$cv$oof$row, ], r$cv$oof$score),
+              tibble(cv_pr_auc = s$mean[["pr_auc"]], cv_top10 = s$mean[["top10_capture"]],
+                     cv_brier = s$mean[["brier"]]))
+  }))
+
+show_table(comparison, "All candidates versus the benchmarks (mean of three out-of-time folds)",
+           dec = c("cv_auc", "cv_auc_sd", "auc_current", "auc_lapsed", "cv_pr_auc", "cv_brier"),
+           pct = "cv_top10",
+           names = c(model = "Model", cv_auc = "ROC AUC", cv_auc_sd = "SD",
+                     auc_current = "AUC, current donors", auc_lapsed = "AUC, lapsed donors",
+                     cv_pr_auc = "PR AUC", cv_top10 = "Top-10% capture", cv_brier = "Brier"))
+cmp <- function(model, col) comparison[[col]][comparison$model == model]   # used in the text
+learned <- comparison |> filter(model %in% names(results))
+```
+
+```{r comparison-plot, fig.height = 4.2}
+# ROC AUC by validation fold for each candidate and the RFM benchmark.
+fold_long <- bind_rows(
+  imap_dfr(results, ~ tibble(model = .y, val_year = .x$cv$folds$val_year,
+                             roc_auc = .x$cv$folds$roc_auc)),
+  bench |> filter(model == "RFM rule") |> transmute(model = "RFM benchmark", val_year, roc_auc)) |>
+  mutate(model = factor(model, levels = c(names(results), "RFM benchmark")))
+
+ggplot(fold_long, aes(val_year, roc_auc, colour = model, linetype = model, shape = model)) +
+  geom_line(linewidth = 0.9) + geom_point(size = 2.4) +
+  scale_colour_manual(values = c(PALETTE[1:5], INK2)) +
+  scale_linetype_manual(values = c(rep("solid", 5), "dashed")) +
+  scale_shape_manual(values = c(rep(16, 5), 15)) +
+  scale_x_continuous(breaks = 2022:2024) +
+  guides(colour = guide_legend(nrow = 2)) +
+  labs(title = "Out-of-time ROC AUC by fold",
+       x = "Validation snapshot (outcome is the following FY)", y = "ROC AUC")
+
+pl_folds <- results[["Penalized logistic"]]$cv$folds
+rfm_folds <- filter(bench, model == "RFM rule")
+fold_gain <- tibble(val_year = rfm_folds$val_year, rfm_auc = rfm_folds$roc_auc,
+                    penalized_logistic_auc = pl_folds$roc_auc) |>
+  mutate(gain = penalized_logistic_auc - rfm_auc)
+show_table(fold_gain, "Selected model versus RFM, fold by fold",
+           dec = c("rfm_auc", "penalized_logistic_auc", "gain"),
+           names = c(val_year = "Validation snapshot", rfm_auc = "RFM AUC",
+                     penalized_logistic_auc = "Penalized logistic AUC", gain = "Gain"))
+```
+
+**Interpretation.**
+
+* **Every learned model beats the RFM benchmark on mean ROC AUC** (`r r3(learned$cv_auc)` versus `r d3(cmp("RFM rule", "cv_auc"))`), though the decision tree only barely. All except the tree also beat it on PR AUC (up to `r d3(max(learned$cv_pr_auc))` versus `r d3(cmp("RFM rule", "cv_pr_auc"))`). Top-decile capture is essentially tied (`r pc(min(learned$cv_top10))`–`r pc(max(learned$cv_top10))` versus `r pc(cmp("RFM rule", "cv_top10"))`), because the top decile is mostly current donors under any method. The fold table shows that the selected model's advantage over RFM holds in each validation year (`r sprintf("+%.3f", min(fold_gain$gain))` to `r sprintf("+%.3f", max(fold_gain$gain))`), not only on average.
+* **The margin is small.** Most of the ranking power comes from separating current from lapsed donors, which the RFM rule already does. The improvement shows up *within* segments: among current donors the penalized logistic regression reaches `r d3(cmp("Penalized logistic", "auc_current"))` AUC versus `r d3(cmp("RFM rule", "auc_current"))` for RFM, and among lapsed donors `r d3(cmp("Penalized logistic", "auc_lapsed"))` versus `r d3(cmp("RFM rule", "auc_lapsed"))`. Both within-segment numbers remain low in absolute terms.
+* **The flexible models do not beat the linear model.** The random forest (`r d3(cmp("Random forest", "cv_auc"))`) and gradient boosting (`r d3(cmp("Gradient boosting", "cv_auc"))`) come close but do not exceed the penalized logistic regression on ROC AUC, PR AUC, or Brier score. When the signal is mostly a step function plus a few monotone effects, a well-specified linear model with engineered interactions is enough.
+* **The learned models are calibrated.** Their Brier scores (`r r3(learned$cv_brier)`) are well below the no-information benchmark (`r d3(cmp("No-information (base rate)", "cv_brier"))`). The RFM rule cannot provide probabilities at all, so it cannot be used to forecast next-year donors or revenue.
+
+We select the **penalized logistic regression** as the best model. It has the best ROC AUC, PR AUC, Brier score, and within-segment AUC, is among the most stable across folds (SD `r d3(cmp("Penalized logistic", "cv_auc_sd"))`), trains in seconds, and gives coefficients that PBS Utah staff can read.
+
+## Do engagement and demographic features add value?
+
+The EDA suggested that Passport viewing and campaign response mostly track donor status. We test that directly by refitting the two strongest model types on nested feature sets with the same rolling-origin folds.
+
+```{r ablation}
+best_lr  <- results[["Penalized logistic"]]$params
+best_xgb <- results[["Gradient boosting"]]$params
+
+# Add current-donor interactions only when the main effect is in the set.
+lr_cols <- function(base) {
+  inter <- intersect(INTERACT, base)
+  if (!"gave_this_fy" %in% base || length(inter) == 0) return(base)
+  c(base, paste0("cur_x_", inter))
+}
+feature_sets <- list(
+  "Recency only (gave this FY, years since gift)" = c("gave_this_fy", "yrs_since_cap"),
+  "EDA 7 history features" = EDA7,
+  "All history" = HIST,
+  "History + engagement" = c(HIST, ENG),
+  "History + demographics" = c(HIST, DEMO),
+  "All features" = ALL)
+
+ablation <- imap_dfr(feature_sets, function(cols, label) {
+  f_lr  <- rolling_cv(do.call(make_glmnet, best_lr), lr_cols(cols))$folds
+  f_xgb <- rolling_cv(do.call(make_xgb, best_xgb), cols)$folds
+  tibble(feature_set = label, n_features = length(cols),
+         logistic_cv_auc = mean(f_lr$roc_auc), boosting_cv_auc = mean(f_xgb$roc_auc),
+         logistic_cv_brier = mean(f_lr$brier))
+})
+show_table(ablation, "Incremental value of each feature group (mean CV across folds)",
+           dec = c("logistic_cv_auc", "boosting_cv_auc", "logistic_cv_brier"),
+           names = c(feature_set = "Feature set", n_features = "Features",
+                     logistic_cv_auc = "Logistic ROC AUC", boosting_cv_auc = "Boosting ROC AUC",
+                     logistic_cv_brier = "Logistic Brier"))
+abl <- function(label, col) ablation[[col]][ablation$feature_set == label]
+```
+
+Recency alone (two features) reaches an AUC of `r d3(abl("Recency only (gave this FY, years since gift)", "logistic_cv_auc"))` with the logistic model, essentially the same as the RFM rule, which confirms that the benchmark's strength comes almost entirely from recency. Adding the rest of the giving history raises AUC to `r d3(abl("All history", "logistic_cv_auc"))` for the logistic model and `r d3(abl("All history", "boosting_cv_auc"))` for boosting. **Adding engagement or demographic features on top of history changes AUC by 0.001 or less for either model.** This is the incremental test the EDA called for: Passport viewing, campaign response, cultivation, age, gender, and spouse giving carry no information about next-year giving that the giving history does not already contain. A history-only model would serve PBS Utah equally well and would be simpler to maintain. We keep the full specification here so the reported performance matches the configuration chosen by cross-validation.
+
+# The Best Model: Penalized Logistic Regression
+
+## Final fit and performance
+
+The selected model is refit on all four development snapshots (FY2021–FY2024) and evaluated three ways: **in-sample** on the data it was trained on, **cross-validated** (the rolling-origin estimate from Section 5), and on the untouched **FY2025 test snapshot**, whose outcomes are FY2026 gifts. This test set is the best estimate of how the model will perform when PBS Utah uses it.
+
+```{r final-model}
+best  <- results[["Penalized logistic"]]
+FEATS <- best$feats
+spec  <- do.call(make_glmnet, best$params)
+cat(sprintf("Selected hyperparameters: %s penalty, lambda = %g\n",
+            ifelse(best$params$alpha == 1, "lasso (L1)", "ridge (L2)"), best$params$lambda))
+
+final_model <- spec$fit(X_of(dev, FEATS), dev$gave_next_fy)
+dev$p  <- spec$predict(final_model, X_of(dev, FEATS))
+test$p <- spec$predict(final_model, X_of(test, FEATS))
+
+cv_sum <- summarize_folds(best$cv$folds)
+perf <- bind_rows(
+  bind_cols(tibble(model = "Penalized logistic", evaluation = "In-sample (FY2021–24 train)"),
+            metrics(dev$gave_next_fy, dev$p), segment_auc(dev, dev$p)),
+  bind_cols(tibble(model = "Penalized logistic", evaluation = "Rolling-origin CV (mean of 3 folds)"),
+            as_tibble(as.list(cv_sum$mean)), segment_auc(dev[best$cv$oof$row, ], best$cv$oof$score)),
+  bind_cols(tibble(model = "Penalized logistic", evaluation = "Test: FY2025 snapshot → FY2026"),
+            metrics(test$gave_next_fy, test$p), segment_auc(test, test$p)),
+  bind_cols(tibble(model = "RFM benchmark", evaluation = "Test: FY2025 snapshot → FY2026"),
+            metrics(test$gave_next_fy, test$rfm, prob = FALSE), segment_auc(test, test$rfm)),
+  bind_cols(tibble(model = "No-information benchmark", evaluation = "Test: FY2025 snapshot → FY2026"),
+            metrics(test$gave_next_fy, rep(mean(dev$gave_next_fy), nrow(test))),
+            tibble(auc_current = 0.5, auc_lapsed = 0.5)))
+
+show_table(perf, "Best model: in-sample, cross-validated, and test performance",
+           dec = c("roc_auc", "pr_auc", "top10_lift", "brier", "auc_current", "auc_lapsed"),
+           pct = "top10_capture",
+           names = c(top10_capture = "Top-10% capture", top10_lift = "Top-10% lift",
+                     auc_current = "AUC, current donors", auc_lapsed = "AUC, lapsed donors"))
+P <- function(row, col) perf[[col]][row]      # shorthand for the text below
+```
+
+```{r bootstrap-test}
+# Paired bootstrap of the test-set AUC difference (model minus RFM):
+# resample donors, recompute both AUCs on the same resample each time.
+set.seed(SEED)
+yt <- test$gave_next_fy
+diffs <- replicate(200, {
+  i <- sample.int(length(yt), replace = TRUE)
+  auc(yt[i], test$p[i]) - auc(yt[i], test$rfm[i])
+})
+boot_tab <- tibble(auc_difference = auc(yt, test$p) - auc(yt, test$rfm),
+                   ci_low = quantile(diffs, 0.025), ci_high = quantile(diffs, 0.975),
+                   share_better = mean(diffs > 0))
+show_table(boot_tab, "Paired bootstrap of the test-set ROC AUC difference (model minus RFM, 200 resamples)",
+           dec4 = c("auc_difference", "ci_low", "ci_high"), pct = "share_better",
+           names = c(auc_difference = "AUC difference", ci_low = "95% CI low",
+                     ci_high = "95% CI high", share_better = "Resamples where model is better"))
+seg_rates <- model_df |> group_by(t) |>
+  summarise(lapsed_rate = mean(gave_next_fy[!current]), current_share = mean(current))
+```
+
+**Reading the performance table.**
+
+* **No overfitting.** In-sample AUC (`r d3(P(1, "roc_auc"))`) is essentially identical to the cross-validated estimate (`r d3(P(2, "roc_auc"))`). That is expected from a regularized linear model with `r length(FEATS)` inputs trained on about `r k(nrow(dev))` rows.
+* **The FY2026 test year is harder for every method.** Test AUC falls to `r d3(P(3, "roc_auc"))` for the model and `r d3(P(4, "roc_auc"))` for the RFM rule. The model is not degrading. FY2026 simply had more of its givers in the segment nobody can rank: lapsed-donor reactivation rose to `r pc(seg_rates$lapsed_rate[seg_rates$t == 2025])` (from `r pc(seg_rates$lapsed_rate[seg_rates$t == 2024])` the year before), and current donors made up only `r pc(seg_rates$current_share[seg_rates$t == 2025])` of the file. The EDA had already flagged FY2026 as different from earlier years. This is exactly the kind of drift that rolling-origin validation is designed to expose.
+* **The model still beats both benchmarks on every test metric:** ROC AUC `r d3(P(3, "roc_auc"))` versus `r d3(P(4, "roc_auc"))`, PR AUC `r d3(P(3, "pr_auc"))` versus `r d3(P(4, "pr_auc"))`, top-decile capture `r pc(P(3, "top10_capture"))` versus `r pc(P(4, "top10_capture"))`, and AUC within current donors `r d3(P(3, "auc_current"))` versus `r d3(P(4, "auc_current"))`.
+* **The ROC AUC gain is borderline on a single year.** The paired bootstrap puts the test AUC difference at `r sprintf("%+.3f", boot_tab$auc_difference)` (95% CI `r sprintf("%+.3f", boot_tab$ci_low)` to `r sprintf("%+.3f", boot_tab$ci_high)`), with the model ahead in `r pc(boot_tab$share_better, 0)` of resamples. Combined with the consistent gains in all three CV folds, the evidence supports a **modest but real** improvement in ranking donors by likelihood of giving. It is not a large one.
+* **Brier score** improves from `r d3(P(5, "brier"))` (no information) to `r d3(P(3, "brier"))`, so the probabilities are informative, not just the ranking.
+
+## Calibration
+
+A ranking is enough for choosing whom to contact first, but forecasting how many donors and dollars to expect requires predicted probabilities that mean what they say.
+
+```{r calibration, fig.width = 5.6, fig.height = 4.6}
+calib <- bind_rows(
+  dev  |> mutate(decile = ntile(p, 10)) |> group_by(decile) |>
+    summarise(predicted = mean(p), observed = mean(gave_next_fy)) |> mutate(set = "Development (in-sample)"),
+  test |> mutate(decile = ntile(p, 10)) |> group_by(decile) |>
+    summarise(predicted = mean(p), observed = mean(gave_next_fy)) |> mutate(set = "Test (FY2026 outcomes)"))
+
+ggplot(calib, aes(predicted, observed, colour = set, shape = set)) +
+  geom_abline(slope = 1, intercept = 0, colour = "#9a9991", linetype = "dotted") +
+  geom_line(linewidth = 0.9) + geom_point(size = 2.4) +
+  scale_colour_manual(values = PALETTE[1:2]) +
+  scale_x_continuous(labels = percent, limits = c(0, 0.7)) +
+  scale_y_continuous(labels = percent, limits = c(0, 0.7)) +
+  coord_equal() +
+  theme(panel.grid.major.x = element_line(colour = GRID, linewidth = 0.4)) +
+  labs(title = "Calibration by decile", x = "Mean predicted probability (decile)",
+       y = "Observed share who gave")
+
+forecast <- tibble(expected_givers = sum(test$p), actual_givers = sum(test$gave_next_fy))
+show_table(forecast, "Forecast check for FY2026", ints = c("expected_givers", "actual_givers"),
+           names = c(expected_givers = "Expected givers (model)", actual_givers = "Actual givers"))
+calib_test <- filter(calib, set == "Test (FY2026 outcomes)")
+```
+
+The model is well calibrated where it matters for planning. It expected `r cm(forecast$expected_givers)` givers among the FY2025 snapshot, and `r cm(forecast$actual_givers)` actually gave in FY2026, an error of `r pc(abs(forecast$expected_givers / forecast$actual_givers - 1))`. Within deciles, the lowest-scored donors gave at `r pc(calib_test$observed[1])` versus `r pc(calib_test$predicted[1])` predicted, and the top decile at `r pc(calib_test$observed[10])` versus `r pc(calib_test$predicted[10])` predicted, consistent with the shift toward lapsed-donor giving in FY2026. For budgeting and revenue forecasting this is a meaningful advantage over the RFM rule, which produces no probabilities at all.
+
+## What drives the predictions?
+
+Because `glmnet` standardizes inputs, we report each coefficient multiplied by its feature's standard deviation: the change in log-odds of giving next year for a one-standard-deviation increase in that feature, holding the others constant.
+
+```{r coefficients, fig.height = 5}
+raw_coef <- as.matrix(coef(final_model, s = best$params$lambda))[-1, 1]
+X_dev <- X_of(dev, FEATS)
+std_coef <- raw_coef * apply(X_dev, 2, sd)
+rm(X_dev)
+top15 <- tibble(feature = names(std_coef), coef = std_coef) |>
+  slice_max(abs(coef), n = 15) |>
+  mutate(feature = reorder(feature, abs(coef)), sign = ifelse(coef > 0, "Raises", "Lowers"))
+
+ggplot(top15, aes(coef, feature, fill = sign)) +
+  geom_col(width = 0.65) +
+  geom_vline(xintercept = 0, colour = INK2, linewidth = 0.4) +
+  scale_fill_manual(values = c(Raises = PALETTE[1], Lowers = PALETTE[2])) +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(colour = GRID, linewidth = 0.4)) +
+  labs(title = "Fifteen largest effects in the final model",
+       x = "Standardized coefficient (log-odds per SD)", y = NULL)
+```
+
+Having given this fiscal year dominates. It is followed by the number of years with a gift, the donor's best giving year so far, and several recurring-history and amount measures. Former major donors and DAF donors are modestly more likely to give again. Several giving-history measures are strongly correlated (for example, payment counts, average gift, and recurring history), so a few of them have offsetting signs. Those coefficients should be read as a group rather than one at a time; together they say that steady, long-tenured, higher-value donors renew most reliably. The only non-history feature among the large effects is the cultivation flag. It marks donors already chosen as high-value prospects, and the ablation shows it does not improve out-of-sample ranking.
+
+# Extension: Ranking by Expected Gift Value
+
+PBS Utah cares about dollars as well as donors. Next-year gift size varies by a factor of 1,000, so the donor most likely to give is not always the most valuable to contact. We add a second-stage model for the size of the gift, given that a gift is made, and rank donors by **expected value = P(give) × E[amount | give]**.
+
+```{r amount-model}
+# Stage 2: gradient boosting on log dollars, fit only on development givers.
+fit_amount <- function(train) {
+  gv <- train[train$gave_next_fy == 1, ]
+  m <- xgb.train(params = list(objective = "reg:squarederror", eta = 0.05, max_depth = 6,
+                               min_child_weight = 20, lambda = 1, tree_method = "hist",
+                               nthread = N_THREADS),
+                 data = xgb.DMatrix(X_of(gv, ALL), label = log1p(gv$amt_next_fy)),
+                 nrounds = 300, verbose = 0)
+  # Duan smearing factor converts log-scale predictions back to dollars.
+  smear <- mean(exp(log1p(gv$amt_next_fy) - predict(m, xgb.DMatrix(X_of(gv, ALL)))))
+  list(model = m, smear = smear)
+}
+predict_amount <- function(a, d) exp(predict(a$model, xgb.DMatrix(X_of(d, ALL)))) * a$smear - 1
+
+amt_fit <- fit_amount(dev)
+test$amt_hat <- predict_amount(amt_fit, test)
+test$ev <- test$p * test$amt_hat
+
+# How well does stage 2 predict gift size for actual FY2026 givers?
+tg <- test[test$gave_next_fy == 1, ]
+log_pred <- predict(amt_fit$model, xgb.DMatrix(X_of(tg, ALL)))
+log_true <- log1p(tg$amt_next_fy)
+naive <- mean(log1p(dev$amt_next_fy[dev$gave_next_fy == 1]))
+r2 <- function(pred) 1 - sum((log_true - pred)^2) / sum((log_true - mean(log_true))^2)
+amount_fit <- tibble(metric = c("R² (log dollars), stage-2 model", "R² (log dollars), predict the mean",
+                                "Spearman correlation, predicted vs. actual dollars"),
+                     value = c(r2(log_pred), r2(rep(naive, length(log_true))),
+                               cor(log_pred, log_true, method = "spearman")))
+show_table(amount_fit, "Stage-2 gift-size model, FY2026 test givers", dec = "value")
+```
+
+Gift size is only partly predictable. The stage-2 model explains about `r pc(amount_fit$value[1], 0)` of the variation in log dollars among FY2026 givers (a constant prediction explains none), with a rank correlation of `r fmt_dec(amount_fit$value[3], 2)` between predicted and actual gift. That is enough to change *which* donors rise to the top of the list, because next-year dollars are concentrated in a small number of larger gifts.
+
+Before using expected value for decisions, we check that its advantage is not a one-year accident by repeating the two-stage fit inside each rolling-origin fold. We compare four ways of choosing the top 1,000 and top 5,000 donors: the RFM rule, a **monetary rule** that ranks by dollars given this fiscal year (the natural major-gift heuristic), the model's P(give), and expected value.
+
+```{r ev-cv}
+dollars_top <- function(d, score, n) sum(d$amt_next_fy[order(score, decreasing = TRUE)[1:n]])
+
+ev_cv <- map_dfr(c(FOLDS, list(list(train = DEV_YEARS, val = TEST_YEAR))), function(f) {
+  tr <- model_df[model_df$t %in% f$train, ]; va <- model_df[model_df$t == f$val, ]
+  m  <- spec$fit(X_of(tr, FEATS), tr$gave_next_fy)
+  p  <- spec$predict(m, X_of(va, FEATS))
+  ev <- p * predict_amount(fit_amount(tr), va)
+  rfm <- rfm_score(va)
+  map_dfr(c(1000, 5000), function(n) tibble(
+    contacts = n,
+    validation = ifelse(f$val == TEST_YEAR, "Test FY2025", paste("CV fold", f$val)),
+    rfm_rule = dollars_top(va, rfm, n), monetary_rule = dollars_top(va, va$amt_this_fy, n),
+    model_p = dollars_top(va, p, n), model_ev = dollars_top(va, ev, n)))
+}) |>
+  mutate(ev_vs_rfm = model_ev / rfm_rule, ev_gain_vs_monetary = model_ev / monetary_rule - 1) |>
+  arrange(contacts, validation)
+
+show_table(ev_cv, "Next-year dollars captured by each ranking, by fold",
+           ints = "contacts", money = c("rfm_rule", "monetary_rule", "model_p", "model_ev"),
+           dec1 = "ev_vs_rfm", pct = "ev_gain_vs_monetary",
+           names = c(rfm_rule = "RFM rule", monetary_rule = "Monetary rule (this-FY $)",
+                     model_p = "Model P(give)", model_ev = "Model EV",
+                     ev_vs_rfm = "EV ÷ RFM", ev_gain_vs_monetary = "EV gain vs. monetary rule"))
+ev1k <- filter(ev_cv, contacts == 1000); ev5k <- filter(ev_cv, contacts == 5000)
+```
+
+Both value-based rankings, expected value and the simple monetary rule, capture **`r fmt_dec(min(ev1k$ev_vs_rfm), 1)` to `r fmt_dec(max(ev1k$ev_vs_rfm), 1)` times the dollars of the RFM rule** for a 1,000-person list in every fold and the test year. The RFM rule is built for response rather than value. Expected value edges out the monetary rule in every fold, but only by `r pc(min(ev1k$ev_gain_vs_monetary))`–`r pc(max(ev1k$ev_gain_vs_monetary))` for 1,000 donors and `r pc(min(ev5k$ev_gain_vs_monetary))`–`r pc(max(ev5k$ev_gain_vs_monetary))` for 5,000. Once DAF and other soft-credited gifts are counted as the donor's own giving, as the sponsor's dictionary requires, this year's dollars already identify most high-value donors. The model's contribution to *value* ranking is therefore small. The practical lesson is to rank small, high-touch lists by value (expected value or this year's dollars), never by response propensity alone.
+
+# Business Validation
+
+The statistical metrics show that the model beats the benchmark. Business validation asks whether it changes a real outreach decision enough to matter. All results in this section use the FY2025 test snapshot and actual FY2026 outcomes, which the model never saw.
+
+## Gains: donors and dollars found per contact
+
+```{r gains, fig.width = 9.5, fig.height = 4.2}
+set.seed(SEED)
+test$random <- runif(nrow(test))
+gain_curve <- function(score, value, label, target) {
+  o <- order(score, decreasing = TRUE); v <- value[o]
+  keep <- unique(c(seq(1, length(v), by = 25), length(v)))     # thin points for plotting
+  tibble(x = keep / length(v), y = cumsum(v)[keep] / sum(v), method = label, target = target)
+}
+curves <- map_dfr(c("gave_next_fy", "amt_next_fy"), function(target) {
+  lab <- ifelse(target == "gave_next_fy", "FY2026 givers found", "FY2026 dollars found")
+  bind_rows(gain_curve(test$ev, test[[target]], "Model: expected value", lab),
+            gain_curve(test$p, test[[target]], "Model: P(give)", lab),
+            gain_curve(test$rfm, test[[target]], "RFM benchmark", lab),
+            gain_curve(test$random, test[[target]], "Random", lab))
+}) |>
+  mutate(method = factor(method, levels = c("Model: expected value", "Model: P(give)",
+                                            "RFM benchmark", "Random")),
+         target = factor(target, levels = c("FY2026 givers found", "FY2026 dollars found"))) |>
+  filter(x <= 0.5)
+
+ggplot(curves, aes(x, y, colour = method, linetype = method)) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ target) +
+  scale_colour_manual(values = c(PALETTE[1:3], "#9a9991")) +
+  scale_linetype_manual(values = c("solid", "solid", "dashed", "dotted")) +
+  scale_x_continuous(labels = percent) + scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "Cumulative share of FY2026 givers and dollars, by share of donors contacted",
+       x = "Share of solicitable donors contacted", y = "Cumulative share captured")
+```
+
+In the left panel, the model's P(give) and the RFM rule nearly coincide. Both find about `r pc(top_capture(test$gave_next_fy, test$p), 0)` of FY2026 givers in the first 10% of the list, which is essentially the current-donor group, and both then rise at the same slope as random selection, because beyond that point every remaining donor is lapsed and no method can rank them. The right panel shows that value-based ranking reaches a larger share of FY2026 dollars than RFM for the first few percent of the list, where high-touch outreach happens.
+
+## Capacity scenarios
+
+PBS Utah's constraints are counts: eight officer portfolios of 125 prospects (1,000 people), a phone campaign, or a renewal mailing of a few thousand pieces. The table compares what each ranking would have reached in FY2026 at those sizes.
+
+```{r capacity}
+top_n_sum <- function(score, value, n) sum(value[order(score, decreasing = TRUE)[1:n]])
+cap <- map_dfr(c(1000, 5000, 10000, 25000), function(n) tibble(
+  contacts = n,
+  givers_rfm = top_n_sum(test$rfm, test$gave_next_fy, n),
+  givers_model = top_n_sum(test$p, test$gave_next_fy, n),
+  givers_random = n * mean(test$gave_next_fy),
+  dollars_rfm = top_n_sum(test$rfm, test$amt_next_fy, n),
+  dollars_monetary = top_n_sum(test$amt_this_fy, test$amt_next_fy, n),
+  dollars_ev = top_n_sum(test$ev, test$amt_next_fy, n),
+  dollars_random = n * mean(test$amt_next_fy))) |>
+  mutate(ev_gain_vs_rfm = dollars_ev / dollars_rfm - 1,
+         ev_gain_vs_monetary = dollars_ev / dollars_monetary - 1)
+
+show_table(cap, "FY2026 givers and dollars reached at fixed list sizes",
+           ints = c("contacts", "givers_rfm", "givers_model", "givers_random"),
+           money = c("dollars_rfm", "dollars_monetary", "dollars_ev", "dollars_random"),
+           pct = c("ev_gain_vs_rfm", "ev_gain_vs_monetary"),
+           names = c(givers_rfm = "Givers: RFM", givers_model = "Givers: model",
+                     givers_random = "Givers: random", dollars_rfm = "$: RFM",
+                     dollars_monetary = "$: monetary rule", dollars_ev = "$: model EV",
+                     dollars_random = "$: random", ev_gain_vs_rfm = "EV gain vs. RFM",
+                     ev_gain_vs_monetary = "EV gain vs. monetary"))
+```
+
+* **At 1,000 contacts (the eight officer portfolios),** the model finds `r cm(cap$givers_model[1])` FY2026 givers versus `r cm(cap$givers_rfm[1])` for RFM (`r sprintf("%+.0f%%", 100 * (cap$givers_model[1] / cap$givers_rfm[1] - 1))`). Ranked by expected value, the same 1,000 slots reach `r dl(cap$dollars_ev[1])` of FY2026 giving, compared with `r dl(cap$dollars_rfm[1])` for RFM and `r dl(cap$dollars_monetary[1])` for the monetary rule.
+* **At 5,000 contacts,** the model finds `r cm(cap$givers_model[2])` givers versus `r cm(cap$givers_rfm[2])`, and expected value captures `r dl(cap$dollars_ev[2])` versus `r dl(cap$dollars_rfm[2])` for RFM (`r sprintf("%+.0f%%", 100 * cap$ev_gain_vs_rfm[2])`) and `r dl(cap$dollars_monetary[2])` for the monetary rule (`r sprintf("%+.0f%%", 100 * cap$ev_gain_vs_monetary[2])`).
+* **At 10,000 and 25,000 contacts,** every method has already included nearly all current donors. The extra 15,000 contacts between those two list sizes reach only about `r cm(min(cap$givers_rfm[4] - cap$givers_rfm[3], cap$givers_model[4] - cap$givers_model[3]))`–`r cm(max(cap$givers_rfm[4] - cap$givers_rfm[3], cap$givers_model[4] - cap$givers_model[3]))` more givers (under 4%), close to the lapsed-donor base rate, because they are all lapsed donors.
+
+The practical implication is that **modeling adds the most value when capacity is tight**: more givers per contact than RFM, and, combined with value ranking, far more dollars. For broad, cheap outreach to lapsed donors no method does better than random selection.
+
+## A break-even contact rule
+
+Calibrated expected values allow a simple decision rule: contact a donor only when expected next-year revenue exceeds the cost of the contact. The costs below are illustrative assumptions (about \$1 for a mailed appeal and \$8 for a staffed phone call), not PBS Utah figures. In the table, *givers reached* and *dollars reached* are the shares of FY2026 givers and dollars that fall among contacted donors, and *\$ from skipped donors* is the FY2026 giving from donors the rule would skip. That last figure is an **upper bound** on the revenue at risk, since many of those gifts would arrive without the extra contact.
+
+```{r breakeven}
+breakeven <- map_dfr(list(c("Mail (~$1)", 1), c("Phone (~$8)", 8)), function(ch) {
+  cost <- as.numeric(ch[2]); contact <- test$ev >= cost
+  tibble(channel = ch[1], share_contacted = mean(contact), contacts = sum(contact),
+         givers_reached = sum(test$gave_next_fy[contact]) / sum(test$gave_next_fy),
+         dollars_reached = sum(test$amt_next_fy[contact]) / sum(test$amt_next_fy),
+         cost_avoided = sum(!contact) * cost,
+         skipped_dollars = sum(test$amt_next_fy[!contact]))
+})
+show_table(breakeven, "Break-even contact rule (illustrative costs)",
+           pct = c("share_contacted", "givers_reached", "dollars_reached"), ints = "contacts",
+           money = c("cost_avoided", "skipped_dollars"),
+           names = c(channel = "Channel (assumed cost)", givers_reached = "FY2026 givers reached",
+                     dollars_reached = "FY2026 dollars reached", cost_avoided = "Contact cost avoided",
+                     skipped_dollars = "FY2026 $ from skipped donors"))
+lapsed_test <- test[!test$current, ]
+```
+
+For a low-cost mail appeal, `r pc(breakeven$share_contacted[1])` of donors have expected value above \$1, because even a 3% chance of a gift of around `r dl(median(lapsed_test$amt_hat))` is worth more than a stamp. The model therefore supports mailing nearly the whole solicitable file rather than suppressing lapsed donors. For an \$8 phone call the picture changes. The rule calls only `r cm(breakeven$contacts[2])` donors (`r pc(breakeven$share_contacted[2], 0)`), who account for `r pc(breakeven$givers_reached[2], 0)` of FY2026 givers and `r pc(breakeven$dollars_reached[2], 0)` of FY2026 dollars. It avoids about `r dl(round(breakeven$cost_avoided[2], -3))` in calling cost, while skipped donors gave at most `r dl(round(breakeven$skipped_dollars[2], -3))`. These figures depend on the assumed costs and on the assumption that contact is what produces the gift, which the next section calls into question. They show how a calibrated model turns into a decision rule; they do not prove a return on investment.
+
+## Prediction is not persuasion
+
+The model identifies who is likely to give, not who will give *because* they are contacted. The cultivation program is the only place in the data with a randomized holdout, so we re-check it with the corrected giving ledger.
+
+```{r cultivation}
+cv_any <- cultivation_raw |>
+  rename(id = synthetic_id, t = fiscal_year) |>
+  left_join(select(panel_slim, id, t, gave_next_fy, amt_next_fy), by = c("id", "t")) |>
+  mutate(gave_next_fy = coalesce(gave_next_fy, 0L), amt_next_fy = coalesce(amt_next_fy, 0),
+         group = ifelse(contacted, "Contacted", "Holdout"))
+
+set.seed(SEED)
+c_amt <- cv_any$amt_next_fy[cv_any$contacted]; h_amt <- cv_any$amt_next_fy[cv_any$holdout]
+boot_any <- replicate(2000, mean(sample(c_amt, replace = TRUE)) - mean(sample(h_amt, replace = TRUE)))
+any_tab <- cv_any |> group_by(group) |>
+  summarise(n = n(), gave_next_fy = mean(gave_next_fy), mean_next_fy_dollars = mean(amt_next_fy))
+any_ci <- quantile(boot_any, c(0.025, 0.975))
+
+show_table(any_tab,
+           sprintf("Cultivation: next-year giving, contacted vs. holdout (difference %s; bootstrap 95%% CI %s to %s)",
+                   dl(mean(c_amt) - mean(h_amt)), dl(any_ci[1]), dl(any_ci[2])),
+           ints = "n", pct = "gave_next_fy", money = "mean_next_fy_dollars",
+           names = c(group = "Group", n = "Donor-years", gave_next_fy = "Gave next FY",
+                     mean_next_fy_dollars = "Mean next-FY giving"))
+```
+
+Recomputed with the corrected giving ledger, contacted cultivation prospects gave slightly more in the following year than the randomized holdout (`r pc(any_tab$gave_next_fy[1])` versus `r pc(any_tab$gave_next_fy[2])` gave; `r dl(any_tab$mean_next_fy_dollars[1])` versus `r dl(any_tab$mean_next_fy_dollars[2])` on average). The bootstrap interval for the dollar difference (`r dl(any_ci[1])` to `r dl(any_ci[2])`) includes zero. For *any* next-year gift, then, there is no convincing evidence that officer contact changes behavior: cultivated donors almost always give something anyway. A propensity model ranks donors who are likely to give regardless, so its business value comes from allocating capacity and from forecasting. Section 10 shows that contact *does* have an effect where the program is aimed, on moving donors up to the \$1,000 level.
+
+# Major-Donor Crossing: Who Will Give \$1,000+ Next Year?
+
+## A second business question from the sponsor
+
+The renewal model above answers "who will give again?" The sponsor's data dictionary points to a second, higher-value question. PBS Utah's major-donor tiers start at **\$1,000 a year** (Broadcaster \$1,000–\$4,999, Director \$5,000–\$9,999, Patron \$10,000+), and the cultivation program assigns officers to donors who might *cross* into that tier. Officer capacity is fixed: eight portfolios of 125 donors, or **1,000 slots a year**. The analytic problem is to rank donors who gave less than \$1,000 in FY *t* by their chance of giving \$1,000 or more in FY *t* + 1, so the 1,000 slots go to the right people. Giving here follows the dictionary's definition: payments plus soft credits.
+
+```{r cross-data}
+# Cultivation assignments are made during FY t, so they are known at the snapshot.
+cult_t <- cultivation_raw |>
+  transmute(id = synthetic_id, t = fiscal_year, selected, contacted, program_adopted)
+
+# Population: every prior donor (sustainers included) who gave under $1,000 in FY t.
+xdf <- df |>
+  filter(amt_this_fy < 1000) |>
+  left_join(cult_t, by = c("id", "t")) |>
+  mutate(across(c(selected, contacted, program_adopted), ~ coalesce(.x, FALSE)),
+         crossed = as.integer(amt_next_fy >= 1000),
+         band = cut(amt_this_fy, c(-1, 0, 100, 250, 500, 1000),
+                    labels = c("$0", "$1-100", "$101-250", "$251-500", "$501-999")),
+         band_1_100 = as.numeric(band == "$1-100"), band_101_250 = as.numeric(band == "$101-250"),
+         band_251_500 = as.numeric(band == "$251-500"), band_501_999 = as.numeric(band == "$501-999"),
+         active_sus = as.numeric(active_sustainer), selected_f = as.numeric(selected),
+         contacted_f = as.numeric(contacted),
+         contacted_adopted = as.numeric(contacted & program_adopted),
+         # The simple "major-donor pipeline" rule found in the driver analysis below.
+         in_pool = band == "$501-999" | prior_major == 1 | ever_daf == 1)
+
+rm(df); invisible(gc())                                # free memory: xdf now holds what we need
+
+X_CROSS      <- c(ALL, "band_1_100", "band_101_250", "band_251_500", "band_501_999", "active_sus")
+X_CROSS_CULT <- c(X_CROSS, "selected_f", "contacted_f", "contacted_adopted")
+# With ~50 crossings a year, the logistic model gets a compact set of the inputs that matter.
+X_CROSS_LR      <- c("band_1_100", "band_101_250", "band_251_500", "band_501_999",
+                     "log_amt_this_fy", "log_max_fy_amt", "log_life_amt", "prior_major",
+                     "ever_daf", "daf_n_5", "soft_n_5", "fy_gave_5", "tenure", "gave_this_fy",
+                     "active_sus", "log_avg_gift")
+X_CROSS_LR_CULT <- c(X_CROSS_LR, "selected_f", "contacted_f", "contacted_adopted")
+
+cross_years <- xdf |> group_by(t) |>
+  summarise(donors_under_1000 = n(), crossed_next_fy = sum(crossed), crossing_rate = mean(crossed),
+            selected_for_cultivation = sum(selected), crossings_among_selected = sum(crossed[selected]))
+show_table(cross_years, "Major-donor crossing by snapshot year",
+           ints = c("donors_under_1000", "crossed_next_fy", "selected_for_cultivation",
+                    "crossings_among_selected"), pct2 = "crossing_rate",
+           names = c(t = "Snapshot FY", donors_under_1000 = "Donors under $1,000",
+                     crossed_next_fy = "Crossed next FY"))
+sel_share <- with(filter(cross_years, selected_for_cultivation > 0), crossings_among_selected / crossed_next_fy)
+```
+
+Crossing is **rare**: `r min(cross_years$crossed_next_fy)`–`r max(cross_years$crossed_next_fy)` donors a year out of more than 115,000. It is also **concentrated**: the 1,000 donors officers selected for cultivation account for `r pc(min(sel_share), 0)`–`r pc(max(sel_share), 0)` of each year's crossings. With so few positives per year, we pool the out-of-fold predictions across the three validation years when computing ROC and PR AUC, and we report the number of crossings captured in each year's top 1,000, which matches the business constraint.
+
+## What predicts crossing?
+
+```{r cross-drivers}
+xd <- filter(xdf, t %in% DEV_YEARS)
+rate_by <- function(group, label) {
+  xd |> mutate(g = group) |> group_by(g) |>
+    summarise(donor_years = n(), crossings = sum(crossed), rate = mean(crossed)) |>
+    transmute(characteristic = paste0(label, ": ", g), donor_years, crossings, rate)
+}
+drivers <- bind_rows(
+  rate_by(xd$band, "FY t giving"),
+  rate_by(xd$prior_major == 1, "Gave $1,000+ in an earlier year"),
+  rate_by(xd$ever_daf == 1, "Has given through a DAF"),
+  rate_by(xd$in_pool, "In pipeline pool (any of the three)"))
+show_table(drivers, "Crossing rate by donor characteristic (FY2021–FY2024 snapshots)",
+           ints = c("donor_years", "crossings"), pct2 = "rate",
+           names = c(donor_years = "Donor-years", rate = "Crossing rate"))
+drv <- function(label) drivers$rate[drivers$characteristic == label]
+pool_sizes <- xdf |> group_by(t) |> summarise(pool = sum(in_pool))
+rm(xd); invisible(gc())
+```
+
+Three facts dominate:
+
+* **Distance to the threshold.** Donors giving \$501–\$999 this year cross `r pc(drv("FY t giving: $501-999"), 0)` of the time; donors at \$101–\$250 cross `r pc(drv("FY t giving: $101-250"))` of the time.
+* **Former major donors** (\$1,000+ in an earlier year) cross `r pc(drv("Gave $1,000+ in an earlier year: TRUE"), 0)` of the time.
+* **DAF donors** cross about `r pc(drv("Has given through a DAF: TRUE"), 0)` of the time, roughly `r cm(signif(drv("Has given through a DAF: TRUE") / drv("Has given through a DAF: FALSE"), 2))` times the rate of donors who have never given through a donor-advised fund. The sponsor's dictionary flags DAF giving as a distinct source of predictive information, and the data agree.
+
+Any donor meeting at least one of these conditions is in the **pipeline pool**. It contains only `r cm(min(pool_sizes$pool))`–`r cm(max(pool_sizes$pool))` donors a year, so it fits inside the 1,000 officer slots.
+
+## Models versus simple rules
+
+We compare two simple rules (rank by this year's giving; put the pipeline pool first, then rank by giving) with a logistic regression (on a compact set of 16 giving-history inputs, since there are only about 50 crossings a year to learn from) and gradient boosting (on all inputs). Following the dictionary's guidance on cultivation, each model is fit **with and without** the cultivation indicators, and every method is also scored on donors who were **not selected** for cultivation, where contact cannot inflate the result.
+
+```{r cross-models}
+# Rolling-origin evaluation for crossing; metrics pooled across folds.
+cross_cv <- function(spec = NULL, feats = NULL, rule = NULL, folds = FOLDS) {
+  res <- map(folds, function(f) {
+    va <- xdf[xdf$t == f$val, ]
+    p <- if (!is.null(rule)) rule(va) else {
+      tr <- xdf[xdf$t %in% f$train, ]
+      spec$predict(spec$fit(X_of(tr, feats), tr$crossed), X_of(va, feats))
+    }
+    top <- order(p, decreasing = TRUE)[1:1000]                  # 1,000 officer slots
+    list(y = va$crossed, p = p, sel = va$selected, caught = sum(va$crossed[top]), year = f$val)
+  })
+  y <- unlist(map(res, "y")); p <- unlist(map(res, "p")); s <- unlist(map(res, "sel"))
+  caught <- setNames(map_dbl(res, "caught"), paste0("top1000_", map_dbl(res, "year")))
+  bind_cols(tibble(roc_auc = auc(y, p), pr_auc = avg_precision(y, p),
+                   roc_auc_not_selected = auc(y[!s], p[!s])),
+            as_tibble(as.list(caught)),
+            tibble(top1000_total = sum(caught), crossings_total = sum(y)))
+}
+
+giving_rule  <- function(d) d$amt_this_fy + 1e-6 * d$life_amt
+pool_rule    <- function(d) 1e6 * d$in_pool + giving_rule(d)
+officer_rule <- function(d) 1e6 * d$selected + giving_rule(d)
+cross_logit  <- spec_logit   # glmnet paths are very slow with so few positives
+cross_xgb    <- make_xgb(eta = 0.05, max_depth = 3, min_child_weight = 1, nrounds = 200)
+
+cross_table <- function(folds) {
+  bind_rows(
+    "Rule: rank by FY t giving" = cross_cv(rule = giving_rule, folds = folds),
+    "Rule: pipeline pool first, then giving" = cross_cv(rule = pool_rule, folds = folds),
+    "Officers' actual selection*" = cross_cv(rule = officer_rule, folds = folds),
+    "Logistic, no cultivation info" = cross_cv(cross_logit, X_CROSS_LR, folds = folds),
+    "Logistic, with cultivation info" = cross_cv(cross_logit, X_CROSS_LR_CULT, folds = folds),
+    "Boosting, no cultivation info" = cross_cv(cross_xgb, X_CROSS, folds = folds),
+    "Boosting, with cultivation info" = cross_cv(cross_xgb, X_CROSS_CULT, folds = folds),
+    .id = "method")
+}
+CROSS_NAMES <- c(method = "Method", roc_auc_not_selected = "ROC AUC, not selected",
+                 top1000_total = "Top 1,000 (total)", crossings_total = "Actual crossings")
+ct_cv <- cross_table(FOLDS)
+show_table(ct_cv, "Crossing: crossers captured in each year's top 1,000, and pooled AUC (three CV folds)",
+           dec = c("roc_auc", "pr_auc", "roc_auc_not_selected"),
+           ints = grep("^top1000|crossings_total", names(ct_cv), value = TRUE), names = CROSS_NAMES)
+```
+
+\* *The officers' selection is not a fair benchmark for ranking. Selected donors were then contacted, and contact raises crossing (next section), so their crossing counts are inflated by the treatment itself.*
+
+```{r cross-test}
+# Final test: train on FY2021-2024 snapshots, score the FY2025 snapshot (FY2026 outcomes).
+ct_test <- cross_table(list(list(train = DEV_YEARS, val = TEST_YEAR))) |>
+  select(-roc_auc_not_selected, -top1000_total)
+show_table(ct_test, "Crossing: FY2025 test snapshot (FY2026 outcomes)",
+           dec = c("roc_auc", "pr_auc"), ints = c("top1000_2025", "crossings_total"),
+           names = CROSS_NAMES)
+is_rule <- grepl("^Rule", ct_cv$method); is_model <- grepl("^Logistic|^Boosting", ct_cv$method)
+rng <- function(x) paste0(fmt_dec(min(x), 2), "–", fmt_dec(max(x), 2))
+```
+
+**Interpretation.**
+
+* **For the decision that matters, models and simple rules perform the same.** Across the three validation years, every method puts `r min(ct_cv$top1000_total)`–`r max(ct_cv$top1000_total)` of the `r ct_cv$crossings_total[1]` actual crossers into its top 1,000. In the FY2026 test year the range is `r min(ct_test$top1000_2025)`–`r max(ct_test$top1000_2025)` of `r ct_test$crossings_total[1]`. A difference of a few donors out of roughly 150 is within year-to-year noise.
+* **Models are sharper at the very top.** PR AUC rises from `r rng(ct_cv$pr_auc[is_rule])` for the rules to `r rng(ct_cv$pr_auc[is_model])` for the models in cross-validation, and from `r rng(ct_test$pr_auc[grepl("^Rule", ct_test$method)])` to `r rng(ct_test$pr_auc[grepl("^Logistic|^Boosting", ct_test$method)])` on the test year. The models order the first few hundred prospects slightly better.
+* **The rules rank donors who were not selected as well as or better than the models** (ROC AUC `r rng(ct_cv$roc_auc_not_selected[is_rule])` versus `r rng(ct_cv$roc_auc_not_selected[is_model])`). That is a reminder that very small numbers of positives make flexible models noisy.
+* **The cultivation indicators raise PR AUC but not the number of crossers in the top 1,000.** That is expected: contact changes *whether* a donor crosses, not who was a good prospect beforehand.
+
+<div class="callout tip">
+<div class="callout-title">Recommendation for the crossing problem</div>
+
+Fill officer slots with the **pipeline pool first**: donors who gave \$501–\$999, former \$1,000+ donors, and DAF donors, about `r cm(min(pool_sizes$pool))`–`r cm(max(pool_sizes$pool))` people a year. Then fill the remaining slots in order of model score (or this year's giving). The rule is transparent, needs no model refits, and performs as well as the best model. The larger opportunity is not better ranking but better use of contact, which the next section measures.
+
+</div>
+
+# Does Cultivation Work? A Randomized Uplift Check
+
+Each year, a randomly chosen quarter of the donors selected for cultivation are held out from contact. That randomization lets us estimate the **causal** effect of officer contact on crossing, which no observational model can do. Portfolios adopted the cultivation program on a staggered schedule (two portfolios each in FY2023, FY2024 and FY2025, one in FY2026, one never), so we compare contacted donors with holdouts separately for portfolios that had and had not adopted the program.
+
+```{r uplift}
+cu <- cultivation_raw |>
+  rename(id = synthetic_id, t = fiscal_year) |>
+  left_join(select(panel_slim, id, t, amt_this_fy, amt_next_fy), by = c("id", "t")) |>
+  mutate(across(c(amt_this_fy, amt_next_fy), ~ coalesce(.x, 0)),
+         crossed = as.integer(amt_next_fy >= 1000))
+
+set.seed(SEED)
+uplift <- cu |>
+  group_by(program_adopted) |>
+  group_modify(function(g, key) {
+    c_ <- g$crossed[g$contacted]; h_ <- g$crossed[g$holdout]
+    boot <- replicate(2000, mean(sample(c_, replace = TRUE)) - mean(sample(h_, replace = TRUE)))
+    tibble(contacted_n = length(c_), holdout_n = length(h_),
+           contacted_rate = mean(c_), holdout_rate = mean(h_), uplift = mean(c_) - mean(h_),
+           ci_low = quantile(boot, 0.025), ci_high = quantile(boot, 0.975))
+  }) |>
+  ungroup() |>
+  mutate(program_adopted = ifelse(program_adopted, "Yes", "No"))
+
+show_table(uplift, "Randomized effect of officer contact on crossing to $1,000+",
+           ints = c("contacted_n", "holdout_n"), pct = c("contacted_rate", "holdout_rate"),
+           pts = c("uplift", "ci_low", "ci_high"),
+           names = c(program_adopted = "Portfolio adopted program", contacted_n = "Contacted",
+                     holdout_n = "Holdout", contacted_rate = "Crossing rate, contacted",
+                     holdout_rate = "Crossing rate, holdout", ci_low = "95% CI low",
+                     ci_high = "95% CI high"))
+U <- filter(uplift, program_adopted == "Yes"); U0 <- filter(uplift, program_adopted == "No")
+```
+
+```{r uplift-value}
+# Rough value of the program per 125-donor portfolio per year.
+lift <- U$uplift
+crosser_median <- median(cu$amt_next_fy[cu$crossed == 1])
+selected_median <- median(cu$amt_this_fy)
+gain_per_crosser <- crosser_median - selected_median
+value_tab <- tibble(extra_crossings = 125 * lift, crosser_median = crosser_median,
+                    selected_median = selected_median, extra_giving = 125 * lift * gain_per_crosser)
+show_table(value_tab, "Rough value of cultivation per adopted 125-donor portfolio",
+           dec1 = "extra_crossings", money = c("crosser_median", "selected_median", "extra_giving"),
+           names = c(extra_crossings = "Extra crossings per portfolio (125 contacted)",
+                     crosser_median = "Median next-FY giving of a crosser",
+                     selected_median = "Median FY t giving of selected donors",
+                     extra_giving = "Approx. extra giving per portfolio-year"))
+
+# How many new major donors stay at $1,000+ the following year?
+stay <- map_dbl(2021:2024, function(t) {
+  crossed <- AMT[, as.character(t)] < 1000 & AMT[, as.character(t + 1)] >= 1000 &
+    rowSums(AMT[, years <= t, drop = FALSE]) > 0
+  mean(AMT[crossed, as.character(t + 2)] >= 1000)
+})
+```
+
+**Officer contact causes crossing, but only once a portfolio has adopted the cultivation program.** In adopted portfolios, contacted donors crossed at `r pc(U$contacted_rate)` versus `r pc(U$holdout_rate)` for randomized holdouts: an uplift of **`r fmt_dec(100 * U$uplift, 1)` percentage points (95% CI `r fmt_dec(100 * U$ci_low, 1)` to `r fmt_dec(100 * U$ci_high, 1)`)**, about `r fmt_dec(U$contacted_rate / U$holdout_rate, 1)` times the holdout rate. In portfolios that had not adopted the program, the difference is `r fmt_dec(100 * U0$uplift, 1)` points and its interval (`r fmt_dec(100 * U0$ci_low, 1)` to `r fmt_dec(100 * U0$ci_high, 1)`) includes zero.
+
+This revises the EDA's conclusion. The EDA found no effect of contact on *any* next-year gift, and Section 8.4 confirms that, because cultivated donors almost always give something anyway. The effect appears where the program is aimed: moving donors **up to the major-gift level**. At this uplift, a 125-donor adopted portfolio produces about `r round(125 * lift)` additional major donors per year. Using medians (a crosser gives about `r dl(crosser_median)` against `r dl(selected_median)` before), that is roughly `r dl(round(value_tab$extra_giving, -2))` of extra giving per portfolio-year. New major donors are fragile, though. In our ledger only `r pc(min(stay), 0)`–`r pc(max(stay), 0)` of donors who cross stay at \$1,000 or more the following year, although most keep giving something. Keeping new major donors at that level is therefore as important as creating them.
+
+Two cautions. The sponsor's dictionary notes that cultivation effects in this synthetic release are simulated, so the size of the effect should be re-measured on real data. And the experiment only covers the donors officers chose, so we do not yet know whether contact has the same effect on pipeline-pool donors who already cross at a high rate. That is a direct test to run next year.
+
+# Growing the Donor Base: Ideas Beyond the Model
+
+Scoring donors is only one lever. Looking across all nine tables for other places where PBS Utah could gain donors or dollars turned up several opportunities, along with a few promising-sounding ideas that the data do not support.
+
+## Evidence
+
+```{r growth-evidence}
+REC <- NREC > 0                      # recurring payment in that FY
+fy_col <- function(m, t) m[, as.character(t)]
+
+# 1. One-time donors who start a monthly gift the next year, and retention by type.
+conv_stats <- map_dfr(2022:2025, function(t) {
+  gave <- fy_col(AMT, t) > 0; sus <- fy_col(REC, t); one <- gave & !sus
+  tibble(conv = sum(one & fy_col(REC, t + 1)) / sum(one),
+         ret_one = sum(fy_col(AMT, t + 1) > 0 & one) / sum(one),
+         ret_sus = sum(fy_col(AMT, t + 1) > 0 & gave & sus) / sum(gave & sus),
+         n_one = sum(one))
+})
+# 2. Three-year forward value of an FY2022 donor, by type.
+gave22 <- fy_col(AMT, 2022) > 0; sus22 <- fy_col(REC, 2022)
+fwd <- rowSums(AMT[, c("2023", "2024", "2025")])
+fwd_sus <- mean(fwd[gave22 & sus22]); fwd_one <- mean(fwd[gave22 & !sus22])
+# 3. First-year versus repeat donors (non-sustainers).
+cur <- filter(model_df, current)
+# 5. Dead ends: spouses who never gave; lapsed donors who still watch Passport.
+donor_ids <- unique(gifts$id)
+never_spouses <- cons |> filter(!is.na(spouse_id), id %in% donor_ids, !(spouse_id %in% donor_ids)) |> nrow()
+recent_lapsed <- model_df |> filter(!current, gave_last_fy == 1) |>
+  left_join(transmute(pp, id, t, watching = TRUE), by = c("id", "t")) |>
+  mutate(watching = coalesce(watching, FALSE))
+
+evidence <- tribble(
+  ~measure, ~value, ~kind,
+  "One-time donors who switch to monthly giving next FY", mean(conv_stats$conv), "pct",
+  "Next-FY retention: one-time donors", mean(conv_stats$ret_one), "pct",
+  "Next-FY retention: monthly sustainers", mean(conv_stats$ret_sus), "pct",
+  "3-year forward giving: FY2022 sustainer", fwd_sus, "money",
+  "3-year forward giving: FY2022 one-time donor", fwd_one, "money",
+  "Renewal rate: first-year donors", mean(cur$gave_next_fy[cur$new_donor == 1]), "pct",
+  "Renewal rate: repeat donors", mean(cur$gave_next_fy[cur$new_donor == 0]), "pct",
+  "Crossing rate: donors giving $501-999", drv("FY t giving: $501-999"), "pct",
+  "Crossing rate: DAF donors", drv("Has given through a DAF: TRUE"), "pct",
+  "Crossing uplift from contact (adopted portfolios)", U$uplift, "pts",
+  "Reactivation rate: lapsed donors", mean(model_df$gave_next_fy[!model_df$current]), "pct",
+  "Donors' spouses who have never given", never_spouses, "int",
+  "Reactivation: recently lapsed, still watching Passport", mean(recent_lapsed$gave_next_fy[recent_lapsed$watching]), "pct",
+  "Reactivation: recently lapsed, not watching", mean(recent_lapsed$gave_next_fy[!recent_lapsed$watching]), "pct") |>
+  mutate(value = case_when(kind == "pct" ~ fmt_pct(value), kind == "money" ~ fmt_dol(value),
+                           kind == "pts" ~ fmt_pts(value), TRUE ~ fmt_int(value))) |>
+  select(-kind)
+show_table(evidence, "Evidence behind the growth opportunities")
+E <- function(label) evidence$value[evidence$measure == label]
+```
+
+## Sizing the opportunities
+
+The scenarios below translate the evidence into rough annual dollars. **Every assumption is ours, and each one is labeled.** The dollar figures are observational upper bounds: for example, donors who choose monthly giving may differ from those who do not. They are meant to rank where testing effort should go, not to forecast revenue.
+
+```{r growth-sizing}
+n_one_time <- mean(tail(conv_stats$n_one, 3))
+n_sus <- sum(fy_col(AMT, 2025) > 0 & fy_col(REC, 2025))
+base_conv <- mean(conv_stats$conv)
+sizing <- tibble(
+  opportunity = c("Offer monthly giving at every renewal",
+                  "Adopt cultivation in the remaining portfolio and keep all 8 active",
+                  "Fill officer slots from the pipeline pool first",
+                  "Annual sustainer upgrade ask (+$5/month)"),
+  assumption = c("Conversion rises from the current rate to 5% of one-time donors",
+                 "Adopted-portfolio uplift holds; 125 contacts per portfolio",
+                 "Pool donors respond to contact like current selections",
+                 "10% of current sustainers accept"),
+  extra_per_year = c(n_one_time * (0.05 - base_conv), 125 * lift, NA, 0.10 * n_sus),
+  value = c(n_one_time * (0.05 - base_conv) * (fwd_sus - fwd_one), 125 * lift * gain_per_crosser,
+            NA, 0.10 * n_sus * 60),
+  value_basis = c("3-year forward giving gap, sustainer vs. one-time",
+                  "Per additional adopted portfolio, per year",
+                  "Test before sizing: uplift for high-propensity donors is unknown",
+                  "First-year added giving"))
+show_table(sizing, "Rough sizing of growth opportunities (our assumptions, labeled)",
+           ints = "extra_per_year", money = "value",
+           names = c(extra_per_year = "Extra donors or gifts per year", value = "Approx. value"))
+```
+
+## Ideas worth testing
+
+1. **Make monthly giving the default renewal option.** This is the clearest retention gap in the data. Sustainers renew `r E("Next-FY retention: monthly sustainers")` of the time versus `r E("Next-FY retention: one-time donors")` for one-time donors, and give about three times as much over the next three years (`r E("3-year forward giving: FY2022 sustainer")` versus `r E("3-year forward giving: FY2022 one-time donor")`). Yet only about `r E("One-time donors who switch to monthly giving next FY")` of one-time donors switch to monthly giving each year. Ideas include offering monthly giving as the first choice on renewal forms, framing Passport as "\$5 a month", and running a monthly-conversion appeal at the first-year anniversary. Raising conversion to 5% would add about `r k(sizing$extra_per_year[1], 10)` sustainers a year.
+2. **Run an annual sustainer upgrade ask.** About `r k(n_sus, 100)` sustainers already give automatically. A small upgrade request (for example, +\$5 a month, or an opt-in inflation adjustment) touches the most loyal group at almost no cost. If 10% accept, that is about `r dl(round(sizing$value[4], -3))` in the first year.
+3. **Turn uplift, not propensity, into the officer selection rule.** The randomized holdout shows contact works once the program is adopted. Adopt it in every portfolio, keep a small random holdout each year to keep measuring the effect, and test contact on pipeline-pool donors. Over time the holdouts make it possible to fit an *uplift* model that targets donors whose behavior contact changes, not just donors who were going to cross anyway.
+4. **Steward new major donors in their second year.** Only `r pc(min(stay), 0)`–`r pc(max(stay), 0)` of donors who cross \$1,000 stay at that level the following year. A second-year stewardship touch (a thank-you from an officer, a behind-the-scenes Passport preview, a station visit) protects the dollars that cultivation creates.
+5. **Build a major-donor on-ramp around the \$1,000 threshold.** Donors at \$501–\$999 cross `r E("Crossing rate: donors giving $501-999")` of the time without special treatment. Ideas include a named "almost-Broadcaster" tier, ask amounts that show the gap ("\$200 more makes you a Broadcaster"), and matching challenges aimed at this group.
+6. **Make DAF and matching gifts easy.** DAF donors cross into the major tier at `r E("Crossing rate: DAF donors")`, far above the rate for other donors, and soft credits from sponsoring organizations show that matching and pass-through gifts already reach PBS Utah. Ideas include a "give from your DAF" option on every appeal, DAF reminders in November–December when donors make calendar-year grants, and an employer-matching lookup.
+7. **Welcome first-year donors deliberately.** First-year donors renew `r E("Renewal rate: first-year donors")` of the time versus `r E("Renewal rate: repeat donors")` for repeat donors. A welcome series built around Passport and program content, plus an early second-gift or monthly ask, targets the point where the most donors are lost. (The dictionary notes that second gifts are overrepresented in this synthetic release, so the size of this gap should be checked on real data.)
+8. **Stop scoring lapsed donors and start experimenting with them.** Reactivation is flat at about 3% and no feature ranks it. Lapsed donors still produce about a third of next-year dollars from this population. They should get low-cost outreach (email, digital) with randomized holdouts and rotating offers, such as a Passport reactivation offer, so PBS Utah learns what actually brings them back.
+9. **Build the data needed for acquisition.** New donors cannot be modeled from this extract because it lacks the full universe of people who were solicited and never gave, and the dictionary notes that the acquisition-channel signal is not reproduced. Logging every solicitation, including to non-donors, with a holdout is a prerequisite for testing referral programs, gift memberships, or Passport trials.
+
+**Ideas the data do not support:** recruiting donors' spouses (every spouse-linked donor's spouse has already given) and targeting lapsed donors who still watch Passport (they reactivate at `r E("Reactivation: recently lapsed, still watching Passport")`, no better than lapsed donors who do not watch, `r E("Reactivation: recently lapsed, not watching")`).
+
+# Results and Conclusions
+
+**What we built.** A time-safe donor-year panel (FY2021–FY2025 snapshots) built from the sponsor's nine tables using the cleaning and crediting rules in its data dictionary. On it we fit two models. The **renewal model** predicts whether a non-sustaining prior donor gives next year (about `r k(nrow(model_df))` donor-years). The **crossing model** predicts whether a donor below \$1,000 gives \$1,000 or more next year. For each we compared benchmarks and several algorithms using rolling-origin cross-validation and tested on the untouched FY2025 → FY2026 snapshot. We added a gift-size model for expected-value ranking, used the cultivation program's randomized holdout to estimate the causal effect of contact, and sized growth opportunities beyond scoring.
+
+**Data preparation mattered as much as the algorithm.** Correcting the EDA's sustainer flag removed about 20,000 near-certain renewers per year who would otherwise have inflated every metric. Applying the sponsor's cleaning rules (link and copy-row checks, soft credits counted once as personal giving), building the history features with matrix operations, and reconstructing age as of each snapshot kept the features time-safe.
+
+**Renewal model performance.** The best model, a penalized (lasso, λ = `r format(lr_best$lambda, scientific = FALSE)`) logistic regression on history, engagement, and demographic features with current-donor interactions, achieved:
+
+| Evaluation | ROC AUC | PR AUC | Top-10% capture | Brier |
+|---|---|---|---|---|
+| In-sample (FY2021–24) | `r d3(P(1, "roc_auc"))` | `r d3(P(1, "pr_auc"))` | `r pc(P(1, "top10_capture"))` | `r d3(P(1, "brier"))` |
+| Rolling-origin CV (3 folds) | `r d3(P(2, "roc_auc"))` | `r d3(P(2, "pr_auc"))` | `r pc(P(2, "top10_capture"))` | `r d3(P(2, "brier"))` |
+| Test (FY2025 → FY2026) | `r d3(P(3, "roc_auc"))` | `r d3(P(3, "pr_auc"))` | `r pc(P(3, "top10_capture"))` | `r d3(P(3, "brier"))` |
+| RFM benchmark, test | `r d3(P(4, "roc_auc"))` | `r d3(P(4, "pr_auc"))` | `r pc(P(4, "top10_capture"))` | — |
+
+It beats the RFM benchmark in every CV fold and on every test metric. The ROC AUC margin is small (the test-year bootstrap interval just includes zero); the PR AUC and within-current-donor gains are larger. Random forests and gradient boosting did not outperform the linear model, and engagement and demographic features added nothing beyond giving history.
+
+**Crossing model performance.** On the business metric (crossers captured among the 1,000 officer slots), the models and a simple pipeline rule are indistinguishable: `r min(ct_cv$top1000_total)`–`r max(ct_cv$top1000_total)` of `r ct_cv$crossings_total[1]` crossers in cross-validation and `r min(ct_test$top1000_2025)`–`r max(ct_test$top1000_2025)` of `r ct_test$crossings_total[1]` in the test year. The models are slightly sharper at the very top (higher PR AUC), but the rule is transparent and needs no refitting.
+
+**What I learned through the group modeling process.**
+
+1. *A strong benchmark keeps the analysis honest.* Recency alone matches the RFM rule, and the RFM rule is hard to beat. A model that only beat the no-information benchmark (AUC 0.5) would have looked impressive while adding almost nothing for PBS Utah.
+2. *The ceiling is set by the data, not the algorithm.* The four tuned algorithms land within `r d3(diff(range(learned$cv_auc[learned$model != "Logistic (EDA 7 features)"])))` AUC of each other. Lapsed-donor reactivation is flat at about 3% however long a donor has been lapsed, and no feature in the extract ranks lapsed donors much better than chance (AUC ≈ `r fmt_dec(cmp("Penalized logistic", "auc_lapsed"), 2)`).
+3. *Validation design should mirror deployment.* Random k-fold CV happened to be only slightly optimistic here, but only the out-of-time design revealed that FY2026 is a harder year for every method.
+4. *Rank by value for small lists.* For a 1,000-person list, ranking by expected gift value (or simply by this year's dollars) captured `r fmt_dec(min(ev1k$ev_vs_rfm), 1)`–`r fmt_dec(max(ev1k$ev_vs_rfm), 1)` times the RFM rule's next-year dollars. After DAF gifts are credited correctly, the model adds only a few percent over the simple monetary rule.
+5. *Experiments beat observation for decisions about outreach.* Only the randomized cultivation holdout could show that contact changes behavior, and it showed the effect is on *upgrading* to the major tier, not on giving at all. A propensity model alone would have hidden this.
+6. *Read the sponsor's documentation as carefully as the data.* The dictionary's crediting rule (soft credits count as giving) changed our expected-value result, and its notes pointed us to the crossing problem and the cultivation experiment.
+
+<div class="callout tip">
+<div class="callout-title">Can the results solve the business problem?</div>
+
+Partly, and it matters which part.
+
+* **Yes, for allocating scarce, high-touch capacity.** Officer portfolios should be filled from the pipeline pool and then by model score, and phone or premium lists should be ranked by value. Both beat business-as-usual RFM ranking by a wide margin in dollars.
+* **Yes, for forecasting.** The calibrated probabilities predicted the number of FY2026 givers within `r pc(abs(forecast$expected_givers / forecast$actual_givers - 1))`, which supports budgeting and revenue planning.
+* **Yes, for deciding where cultivation pays.** The randomized holdout shows contact raises major-donor crossing by about `r round(100 * U$uplift)` points in adopted portfolios, which justifies adopting the program everywhere while keeping holdouts.
+* **Only marginally, for deciding which current donors to renew.** The model ranks current donors only modestly better than RFM (AUC `r d3(P(3, "auc_current"))` versus `r d3(P(4, "auc_current"))` on the test year).
+* **No, for choosing among lapsed donors.** Nothing in the extract ranks them. The rational approach is low-cost outreach to the whole lapsed pool plus a **randomized holdout**, so PBS Utah can measure whether outreach causes reactivation and eventually train an uplift model.
+
+</div>
+
+**Beyond scoring.** The data point to growth levers that matter more than marginal ranking gains: converting one-time donors to monthly giving (about `r k(sizing$extra_per_year[1], 10)` more sustainers a year at a 5% conversion rate), an annual sustainer upgrade ask, uplift-based cultivation, a major-donor on-ramp for \$501–\$999 donors, DAF-friendly giving, and second-year stewardship for new major donors. Section 11 sizes these and lists the ideas the data do not support.
+
+**Limitations and next steps.** The data are synthetic. The sponsor's dictionary states that cultivation effects are simulated and that some patterns (second gifts, acquisition channel) do not match PBS Utah's records, so effect sizes must be re-measured on real data. The renewal target ignores which appeal produced the gift, so the model predicts propensity, not response to a specific contact. Constituent attributes come from a 2026 snapshot. Recommended next steps are to (1) obtain historical solicitation records so the target can be tied to specific appeals, (2) keep randomized holdouts in cultivation and add them to lapsed-donor and monthly-conversion campaigns, (3) model sustainers separately as an upgrade and retention problem, and (4) refit and recalibrate the models each year as new outcomes arrive, given the drift observed in FY2026.
+
+# Reproducibility
+
+This notebook is an R Markdown document; every chunk is R. To reproduce it:
+
+1. Install the packages once: `install.packages(c("dplyr", "tidyr", "readr", "purrr", "ggplot2", "scales", "rpart", "glmnet", "ranger", "xgboost", "rmarkdown", "htmltools"))`.
+2. Set `data_dir` in the setup chunk (or the `PBS_DATA_DIR` environment variable) to the folder holding the PBS Utah CSV files.
+3. Knit to HTML in RStudio. The full render takes about 15 minutes on a two-core machine, most of it in the random forest, gradient boosting, and feature-set comparisons. It needs about 6 GB of free memory. All random steps use the seed `6813`.
+
+```{r versions}
+show_table(tibble(package = c("R", "dplyr", "ggplot2", "glmnet", "ranger", "xgboost", "rpart"),
+                  version = c(paste(R.version$major, R.version$minor, sep = "."),
+                              map_chr(c("dplyr", "ggplot2", "glmnet", "ranger", "xgboost", "rpart"),
+                                      ~ as.character(packageVersion(.x))))),
+           "Software versions used for this render")
+```
